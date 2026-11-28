@@ -1,4 +1,4 @@
-# Antigravity Pulse Desktop v1.0.4
+# Antigravity Pulse Desktop v1.0.5
 
 The newest desktop release — an all-in-one OLED developer workspace hub with shared Firebase cloud
 sync and a QR-paired Android phone companion. This release resolves Google's *"This browser or app
@@ -7,6 +7,18 @@ Google and third-party sign-ins complete cleanly.
 
 **Companion app:** [Antigravity Pulse for Android](https://github.com/IceCool30/Antigravity-Pulse-) —
 both apps share one Firebase project and one design language.
+
+## What's new in 1.0.5
+
+- **True full-screen Zen mode.** The active workspace now fills the entire window — the old 28px
+  strip at the top is removed, and the normal rail/titlebar stay hidden for the whole session.
+- **A movable Zen dock, like the mobile app.** A compact translucent handle appears only while Zen
+  is active (left edge, 42% down by default). Drag it anywhere; its position is saved and restored
+  across Zen sessions and app restarts. Tap the arrow to open a panel containing a grid of all nine
+  workspaces (including Cloud Sync), a **Settings** button, **Reload**, and **Exit Zen**. Choosing a
+  workspace switches to it while keeping Zen active.
+- The dock disappears when you minimize the app, hide it to the tray, or switch to another
+  application, so it never sits on top of unrelated windows.
 
 ## What's new in 1.0.4
 
@@ -55,8 +67,8 @@ both apps share one Firebase project and one design language.
 
 | File | What it is |
 | --- | --- |
-| `Antigravity-Pulse-Desktop-v1.0.4-Setup.exe` | NSIS installer (per-user, Start Menu + desktop shortcut) |
-| `Antigravity-Pulse-Desktop-v1.0.4-Portable.zip` | Portable build — extract and run, no install |
+| `Antigravity-Pulse-Desktop-v1.0.5-Setup.exe` | NSIS installer (per-user, Start Menu + desktop shortcut) |
+| `Antigravity-Pulse-Desktop-v1.0.5-Portable.zip` | Portable build — extract and run, no install |
 | `latest.yml` | Electron auto-updater release metadata |
 | `SHA256SUMS.txt` | SHA-256 manifest for the release files above |
 
@@ -65,7 +77,7 @@ macOS and Linux packaging is configured; build from source with `npm run dist:ma
 
 ### Windows SmartScreen first-run note
 
-v1.0.4 is an **independent, unsigned build** — it is not code-signed with a commercial certificate
+v1.0.5 is an **independent, unsigned build** — it is not code-signed with a commercial certificate
 yet. On first launch Windows SmartScreen may show **"Windows protected your PC"**. This is expected
 for a new, unsigned publisher:
 
@@ -76,8 +88,8 @@ To be certain the file you downloaded is the one that was published, verify it a
 `SHA256SUMS.txt` before running:
 
 ```powershell
-Get-FileHash .\Antigravity-Pulse-Desktop-v1.0.4-Setup.exe -Algorithm SHA256
-Get-FileHash .\Antigravity-Pulse-Desktop-v1.0.4-Portable.zip -Algorithm SHA256
+Get-FileHash .\Antigravity-Pulse-Desktop-v1.0.5-Setup.exe -Algorithm SHA256
+Get-FileHash .\Antigravity-Pulse-Desktop-v1.0.5-Portable.zip -Algorithm SHA256
 ```
 
 Compare each result with the matching line in `SHA256SUMS.txt`. If they differ, do not run the file.

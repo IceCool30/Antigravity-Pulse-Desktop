@@ -27,6 +27,14 @@ import { setNotificationsEnabled, showNotification } from './notifications'
 import { installApplicationMenu, bindShortcuts, type ShortcutOptions } from './shortcuts'
 import { SettingsStore } from './settings-store'
 import { browserUserAgent } from './sessions'
+import {
+  destroyZenDock,
+  flushZenDock,
+  installZenDock,
+  setZenDockActive,
+  setZenDockOverlayVisible,
+  syncZenDockState
+} from './zen-dock'
 import { destroyNativeToast } from './toast-window'
 import { PulseTray } from './tray'
 import { WorkspaceHost } from './workspace-host'
@@ -387,6 +395,7 @@ async function bootstrap(): Promise<void> {
       const id = info.id
       // Browser tabs are native views too; their page area covers DOM toasts.
       setNativeViewActive(id !== null && id !== 'cloud')
+      syncZenDockState(id)
     },
     onBrowser: (snapshot) => {
       lastBrowser = snapshot
@@ -396,7 +405,9 @@ async function bootstrap(): Promise<void> {
       showNotification(title, body, showWindow)
       toast(title, body, 'error')
     },
-    onExternalLink: (url) => handleExternalLink(url)
+    onExternalLink: (url) => handleExternalLink(url),
+    onZenChanged: (zen) => setZenDockActive(zen),
+    onOverlayChanged: (visible) => setZenDockOverlayVisible(visible)
   })
   host.setFindResultHandler((result) => publish({ type: 'find', payload: result }))
 
@@ -471,6 +482,11 @@ async function bootstrap(): Promise<void> {
     requestQuit: () => requestQuit()
   })
 
+  void installZenDock({
+    getMainWindow: () => mainWindow,
+    userDataPath: app.getPath('userData')
+  })
+
   mainWindow.on('maximize', publishWindowState)
   mainWindow.on('unmaximize', publishWindowState)
   mainWindow.on('focus', publishWindowState)
@@ -509,7 +525,9 @@ async function bootstrap(): Promise<void> {
       try {
         await settingsStore.flush()
         await bridge?.stop()
+        await flushZenDock()
       } finally {
+        destroyZenDock()
         host?.destroy()
         tray?.destroy()
         updater?.dispose()

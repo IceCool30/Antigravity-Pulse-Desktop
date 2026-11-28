@@ -2,6 +2,23 @@
 
 All notable changes to Antigravity Pulse Desktop are documented here.
 
+## [1.0.5] - 2026-11-28
+
+### Changed
+
+- **Zen mode now gives the active workspace the entire window.** The 28px top strip that held the
+  exit control is gone; the rail and titlebar stay hidden for the whole Zen session.
+- **Zen controls moved into a movable floating dock**, modelled on the Android app's fullscreen
+  handle. It appears only while Zen is active, starts at the left edge at 42% height, can be
+  dragged anywhere, and remembers its position across Zen sessions and restarts.
+- The dock contains an expandable panel with a grid of **all nine workspaces plus Settings**, a
+  reload action, and the **Exit Zen** button. Switching workspaces from the dock keeps the new
+  workspace in full-screen Zen mode.
+- The dock is hidden whenever the app is minimized, hidden to tray, or another application has
+  focus, so it never floats over unrelated apps.
+
+[1.0.5]: https://github.com/IceCool30/Antigravity-Pulse-Desktop/releases/tag/v1.0.5
+
 ## [1.0.4] - 2026-11-28
 
 ### Fixed

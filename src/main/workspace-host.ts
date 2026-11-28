@@ -48,6 +48,8 @@ export interface WorkspaceHostOptions {
   onBrowser: (snapshot: BrowserSnapshot) => void
   onCrash: (title: string, body: string) => void
   onExternalLink: (url: string) => void
+  onZenChanged?: (zen: boolean) => void
+  onOverlayChanged?: (visible: boolean) => void
 }
 
 const SHARE_BLANK = 'pulse://home'
@@ -228,14 +230,18 @@ export class WorkspaceHost {
 
   setLayout(input: { railWidth: number; zen: boolean; splitRatio: number }): void {
     this.railWidth = Math.min(320, Math.max(0, Number.isFinite(input.railWidth) ? input.railWidth : 56))
+    const previousZen = this.zen
     this.zen = input.zen === true
+    if (this.zen !== previousZen) this.options.onZenChanged?.(this.zen)
     this.splitRatio = Math.min(0.8, Math.max(0.2, Number.isFinite(input.splitRatio) ? input.splitRatio : 0.5))
     this.layout()
     this.scheduleEmit()
   }
 
   setOverlayVisible(visible: boolean): void {
+    const previous = this.overlayVisible
     this.overlayVisible = visible
+    if (previous !== visible) this.options.onOverlayChanged?.(visible)
     this.layout()
     if (visible) {
       // The shell must own the keyboard while a palette/modal/sheet is open.

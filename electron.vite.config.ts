@@ -22,7 +22,8 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/preload/index.ts'),
-          'browser-compat': resolve(__dirname, 'src/preload/browser-compat.ts')
+          'browser-compat': resolve(__dirname, 'src/preload/browser-compat.ts'),
+          'zen-dock': resolve(__dirname, 'src/preload/zen-dock.ts')
         }
       }
     }

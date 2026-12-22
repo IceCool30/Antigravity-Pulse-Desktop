@@ -53,11 +53,25 @@ export function isSafeId(value: unknown): value is string {
   return typeof value === 'string' && ID_PATTERN.test(value)
 }
 
-function isBlockedHostname(hostname: string): boolean {
+export const GOOGLE_ACCOUNTS_HOST_PATTERN =
+  /^accounts\.google\.(?:com|[a-z]{2}|com?\.[a-z]{2})$/
+
+export function isBlockedHostname(hostname: string): boolean {
   const host = hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (!host) return true
   if (BLOCKED_HOSTS.has(host)) return true
   if (host.startsWith('169.254.')) return true
   if (host === 'metadata.google.internal' || host.startsWith('metadata.')) return true
+  // Expanded or compressed unspecified IPv6 addresses (::, ::0, 0::0, 0:0:0:0:0:0:0:0)
+  if (host.includes(':') && /^[0:]+$/.test(host)) return true
+  // IPv6 link-local range fe80::/10 (fe80: - febf:)
+  if (/^fe[89ab][0-9a-f]:/.test(host)) return true
+  // AWS IPv6 IMDS endpoint (fd00:ec2::254 and expanded forms)
+  if (host === 'fd00:ec2::254' || /^fd00:0*ec2:(?:0*:)*0*254$/.test(host)) return true
+  // IPv4-mapped IPv6 targeting 169.254.0.0/16 or 0.0.0.0/8 (dotted or hex forms)
+  if (/^(?:(?:0{1,4}:){0,5}|::)ffff:(?:169\.254\.|a9fe:|0\.0\.0\.0$|0{1,4}:)/.test(host)) {
+    return true
+  }
   return false
 }
 
@@ -128,12 +142,14 @@ export function normalizePairingUrl(raw: unknown): Result<string> {
 export function stripUrlSecrets(raw: string): string {
   try {
     const parsed = new URL(raw)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
+    parsed.username = ''
+    parsed.password = ''
     parsed.hash = ''
     const sensitive = /(token|key|secret|auth|session|password|bearer)/i
     for (const key of [...parsed.searchParams.keys()]) {
       if (sensitive.test(key)) parsed.searchParams.delete(key)
     }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return ''
     return parsed.toString()
   } catch {
     return ''
@@ -152,7 +168,7 @@ export function isAuthResumeUrl(raw: string): boolean {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
     const host = parsed.hostname.toLowerCase()
     const path = parsed.pathname.toLowerCase()
-    if (host === 'accounts.google.com' || host.startsWith('accounts.google.')) return true
+    if (GOOGLE_ACCOUNTS_HOST_PATTERN.test(host)) return true
     if (host === 'accounts.youtube.com') return true
     if (host.startsWith('clerk.') || host === 'clerk.accounts.dev') return true
     return (
@@ -368,26 +384,34 @@ const AUTH_POPUP_HOSTS = new Set([
 const AUTH_POPUP_SUFFIXES = [
   '.google.com',
   '.googleapis.com',
-  '.googleusercontent.com',
   '.supabase.co',
   '.supabase.com',
   '.vercel.com',
   '.github.com',
   '.t3.codes',
   '.clerk.accounts.dev',
-  '.firebaseapp.com',
-  '.web.app',
   '.auth0.com',
   '.workos.com'
 ]
 
+function resolveConfiguredFirebaseAuthDomain(explicitDomain?: string): string {
+  const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env
+  const candidate =
+    explicitDomain ??
+    env?.['MAIN_VITE_FIREBASE_AUTH_DOMAIN'] ??
+    env?.['RENDERER_VITE_FIREBASE_AUTH_DOMAIN']
+  return typeof candidate === 'string' ? candidate.trim().toLowerCase() : ''
+}
+
 /** True for popup destinations that must stay in a shared-session child window. */
-export function isAllowedAuthPopup(raw: string): boolean {
+export function isAllowedAuthPopup(raw: string, allowedFirebaseAuthDomain?: string): boolean {
   try {
     const parsed = new URL(raw)
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
+    if (parsed.protocol !== 'https:') return false
     const host = parsed.hostname.toLowerCase()
-    if (AUTH_POPUP_HOSTS.has(host) || host.startsWith('accounts.google.')) return true
+    if (AUTH_POPUP_HOSTS.has(host) || GOOGLE_ACCOUNTS_HOST_PATTERN.test(host)) return true
+    const configuredFirebaseDomain = resolveConfiguredFirebaseAuthDomain(allowedFirebaseAuthDomain)
+    if (configuredFirebaseDomain && host === configuredFirebaseDomain) return true
     return AUTH_POPUP_SUFFIXES.some((suffix) => host.endsWith(suffix))
   } catch {
     return false

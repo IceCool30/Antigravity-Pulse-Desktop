@@ -1,21 +1,21 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   GoogleAuthProvider,
-  onAuthStateChanged,
   signInWithCredential,
-  signOut as firebaseSignOut,
-  type User
+  signOut as firebaseSignOut
 } from 'firebase/auth'
 import { Cloud, CloudOff, LogOut, ShieldCheck, User as UserIcon } from 'lucide-react'
 import { errorMessage, invoke } from '../../lib/api'
 import {
   cloudErrorMessage,
+  mergeCloudConnections,
   subscribeProfiles,
   subscribePrompts,
+  type CloudConnectionState,
   type CopilotPromptDoc,
   type ServerProfileDoc
 } from '../../lib/cloud'
-import { getFirebase, isFirebaseConfigured } from '../../lib/firebase'
+import { ensureAuthPersistence, getFirebase, isFirebaseConfigured } from '../../lib/firebase'
 import { useShell } from '../../store/shell'
 import { GoogleMark } from '../BrandIcons'
 import { Badge } from '../ui/Badge'
@@ -27,7 +27,6 @@ import { ProfilesTab } from './ProfilesTab'
 import { PromptsTab } from './PromptsTab'
 
 type CloudTab = 'profiles' | 'prompts' | 'bridge'
-type Connection = 'connecting' | 'live' | 'cached' | 'offline'
 
 function NotConfiguredCard() {
   return (
@@ -62,12 +61,13 @@ function NotConfiguredCard() {
 }
 
 export function CloudSync() {
-  const setCloudAccount = useShell((state) => state.setCloudAccount)
+  const user = useShell((state) => state.cloudAccount)
+  const authReady = useShell((state) => state.cloudAuthReady)
+  const cloudAuthError = useShell((state) => state.cloudAuthError)
+  const googleConfigured = useShell((state) => state.bootstrap?.googleConfigured ?? false)
   const pushToast = useShell((state) => state.pushToast)
-  const [user, setUser] = useState<User | null>(null)
-  const [authReady, setAuthReady] = useState(false)
   const [signingIn, setSigningIn] = useState(false)
-  const [authError, setAuthError] = useState<string | null>(null)
+  const [localAuthError, setLocalAuthError] = useState<string | null>(null)
   const [tab, setTab] = useState<CloudTab>('profiles')
   const [profiles, setProfiles] = useState<ServerProfileDoc[]>([])
   const [prompts, setPrompts] = useState<CopilotPromptDoc[]>([])
@@ -75,98 +75,90 @@ export function CloudSync() {
   const [promptsLoading, setPromptsLoading] = useState(true)
   const [profilesError, setProfilesError] = useState<string | null>(null)
   const [promptsError, setPromptsError] = useState<string | null>(null)
-  const [connection, setConnection] = useState<Connection>('connecting')
+  const [profilesConn, setProfilesConn] = useState<CloudConnectionState>('connecting')
+  const [promptsConn, setPromptsConn] = useState<CloudConnectionState>('connecting')
+  const [listenerEpoch, setListenerEpoch] = useState(0)
+
+  const unsubProfilesRef = useRef<(() => void) | null>(null)
+  const unsubPromptsRef = useRef<(() => void) | null>(null)
 
   const configured = isFirebaseConfigured()
+  const authError = localAuthError ?? cloudAuthError
+  const connection = mergeCloudConnections(profilesConn, promptsConn)
+  const uid = user?.uid ?? null
+
+  const detachListeners = useCallback(() => {
+    unsubProfilesRef.current?.()
+    unsubProfilesRef.current = null
+    unsubPromptsRef.current?.()
+    unsubPromptsRef.current = null
+  }, [])
 
   useEffect(() => {
     const fb = getFirebase()
-    if (!fb) {
-      setAuthReady(true)
-      return
-    }
-    const unsubscribe = onAuthStateChanged(
-      fb.auth,
-      (nextUser) => {
-        setUser(nextUser)
-        setAuthReady(true)
-        setCloudAccount(
-          nextUser
-            ? { email: nextUser.email, name: nextUser.displayName, picture: nextUser.photoURL }
-            : null
-        )
-      },
-      (error) => {
-        setAuthError(cloudErrorMessage(error))
-        setAuthReady(true)
-      }
-    )
-    return () => {
-      unsubscribe()
-      setCloudAccount(null)
-    }
-  }, [setCloudAccount])
-
-  useEffect(() => {
-    const fb = getFirebase()
-    if (!fb || !user) {
+    if (!fb || !uid) {
+      detachListeners()
       setProfiles([])
       setPrompts([])
       setProfilesError(null)
       setPromptsError(null)
-      setConnection('connecting')
+      setProfilesConn('connecting')
+      setPromptsConn('connecting')
       return
     }
     setProfilesLoading(true)
     setPromptsLoading(true)
-    const unsubscribeProfiles = subscribeProfiles(
+    setProfilesConn('connecting')
+    setPromptsConn('connecting')
+
+    unsubProfilesRef.current = subscribeProfiles(
       fb.db,
-      user.uid,
+      uid,
       (docs, meta) => {
         setProfiles(docs)
         setProfilesError(null)
         setProfilesLoading(false)
-        setConnection(meta.fromCache ? 'cached' : 'live')
+        setProfilesConn(meta.fromCache ? 'cached' : 'live')
       },
       (error) => {
         setProfilesError(cloudErrorMessage(error))
         setProfilesLoading(false)
-        setConnection('offline')
+        setProfilesConn('offline')
       }
     )
-    const unsubscribePrompts = subscribePrompts(
+    unsubPromptsRef.current = subscribePrompts(
       fb.db,
-      user.uid,
+      uid,
       (docs, meta) => {
         setPrompts(docs)
         setPromptsError(null)
         setPromptsLoading(false)
-        setConnection(meta.fromCache ? 'cached' : 'live')
+        setPromptsConn(meta.fromCache ? 'cached' : 'live')
       },
       (error) => {
         setPromptsError(cloudErrorMessage(error))
         setPromptsLoading(false)
-        setConnection('offline')
+        setPromptsConn('offline')
       }
     )
     return () => {
-      unsubscribeProfiles()
-      unsubscribePrompts()
+      detachListeners()
     }
-  }, [user])
+  }, [uid, listenerEpoch, detachListeners])
 
   const signIn = async (): Promise<void> => {
     const fb = getFirebase()
-    if (!fb) return
+    if (!fb || !googleConfigured) return
     setSigningIn(true)
-    setAuthError(null)
+    setLocalAuthError(null)
     try {
+      await ensureAuthPersistence()
       // OAuth happens in the system browser via main; we only receive the idToken.
       const tokens = await invoke('auth:google', undefined)
       const credential = GoogleAuthProvider.credential(tokens.idToken)
       await signInWithCredential(fb.auth, credential)
     } catch (caught) {
-      setAuthError(errorMessage(caught))
+      setLocalAuthError(errorMessage(caught))
     } finally {
       setSigningIn(false)
     }
@@ -179,10 +171,15 @@ export function CloudSync() {
   const signOut = async (): Promise<void> => {
     const fb = getFirebase()
     if (!fb) return
+    // Detach Firestore snapshot listeners before signing out so no transient
+    // permission-denied banner flashes while auth state tears down.
+    detachListeners()
     try {
+      await ensureAuthPersistence()
       await firebaseSignOut(fb.auth)
       pushToast({ title: 'Signed out', body: 'Cloud Sync access revoked on this device.', kind: 'info' })
     } catch (caught) {
+      setListenerEpoch((value) => value + 1)
       pushToast({ title: 'Sign out failed', body: errorMessage(caught), kind: 'error' })
     }
   }
@@ -211,12 +208,24 @@ export function CloudSync() {
               for Android. Sign-in opens in your system browser.
             </p>
 
+            {!googleConfigured ? (
+              <div role="note" className="mt-4 rounded-xl border border-warning/30 bg-warning/10 px-4 py-3">
+                <p className="text-xs text-warning">
+                  Google OAuth is not configured for this desktop build. Set{' '}
+                  <span className="font-mono">GOOGLE_OAUTH_CLIENT_ID</span> in your environment and
+                  restart the app to enable Google Sign-In.
+                </p>
+              </div>
+            ) : null}
+
             {authError ? (
               <div role="alert" className="mt-4 rounded-xl border border-error/30 bg-error/10 px-4 py-3">
                 <p className="text-sm text-error">{authError}</p>
-                <Button variant="outline" size="sm" className="mt-2" onClick={() => void signIn()}>
-                  Retry sign-in
-                </Button>
+                {googleConfigured ? (
+                  <Button variant="outline" size="sm" className="mt-2" onClick={() => void signIn()}>
+                    Retry sign-in
+                  </Button>
+                ) : null}
               </div>
             ) : null}
 
@@ -225,6 +234,7 @@ export function CloudSync() {
                 variant="primary"
                 icon={<GoogleMark size={15} />}
                 loading={signingIn}
+                disabled={!googleConfigured}
                 onClick={() => void signIn()}
               >
                 Sign in with Google
@@ -253,9 +263,9 @@ export function CloudSync() {
           <>
             {/* Account row */}
             <header className="flex flex-wrap items-center gap-4">
-              {user.photoURL ? (
+              {user.picture ? (
                 <img
-                  src={user.photoURL}
+                  src={user.picture}
                   alt=""
                   width={36}
                   height={36}
@@ -268,7 +278,7 @@ export function CloudSync() {
                 </span>
               )}
               <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium">{user.displayName ?? 'Google account'}</p>
+                <p className="truncate text-sm font-medium">{user.name ?? 'Google account'}</p>
                 <p className="truncate text-xs text-muted">{user.email ?? user.uid}</p>
               </div>
               {connection === 'live' ? (
@@ -292,7 +302,7 @@ export function CloudSync() {
             </header>
 
             <p className="text-2xs text-muted">
-              Shared test-mode database — keep payloads credential-free.
+              Zero-trust user-isolated cloud storage — device tokens stay local in your OS vault.
             </p>
 
             <Tabs

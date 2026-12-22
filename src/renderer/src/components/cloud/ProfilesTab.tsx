@@ -1,10 +1,9 @@
-import { useMemo, useState } from 'react'
-import { Copy, KeyRound, Pencil, Plus, Search, Server, ShieldCheck, Star, Trash2 } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { Copy, KeyRound, Lock, Pencil, Plus, Search, Server, ShieldCheck, Star, Trash2 } from 'lucide-react'
 import {
   CONNECTION_MODES,
   validateServerProfileInput,
-  type ConnectionMode,
-  type NormalizedServerProfile
+  type ConnectionMode
 } from '@shared/validation'
 import { errorMessage, invoke } from '../../lib/api'
 import {
@@ -157,17 +156,38 @@ function ProfileEditor({
             className="w-32 font-mono"
           />
         </Field>
-        <label className="flex items-center gap-2.5 text-sm">
-          <Toggle label="Keep-alive pinned" checked={keepAlivePinned} onChange={setKeepAlivePinned} />
-          Keep-alive pinned
-        </label>
+        <div className="flex items-center gap-2.5 text-sm">
+          <Toggle
+            id="profile-keep-alive"
+            label="Keep-alive pinned"
+            labelledBy="profile-keep-alive-label"
+            checked={keepAlivePinned}
+            onChange={setKeepAlivePinned}
+          />
+          <label
+            id="profile-keep-alive-label"
+            htmlFor="profile-keep-alive"
+            className="cursor-pointer"
+          >
+            Keep-alive pinned
+          </label>
+        </div>
       </div>
     </Modal>
   )
 }
 
-function VaultDialog({ profile, onClose }: { profile: ServerProfileDoc; onClose: () => void }) {
+function VaultDialog({
+  profile,
+  onTokenChange,
+  onClose
+}: {
+  profile: ServerProfileDoc
+  onTokenChange: (hasToken: boolean) => void
+  onClose: () => void
+}) {
   const pushToast = useShell((state) => state.pushToast)
+  const vaultEncrypted = useShell((state) => state.bootstrap?.vaultEncrypted)
   const [token, setToken] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -183,6 +203,7 @@ function VaultDialog({ profile, onClose }: { profile: ServerProfileDoc; onClose:
     try {
       await invoke('vault:setProfileToken', { profileId: profile.id, token: trimmed })
       setToken('')
+      onTokenChange(true)
       pushToast({ title: 'Token stored locally', body: 'Never written to Firestore.', kind: 'success' })
       onClose()
     } catch (caught) {
@@ -197,6 +218,7 @@ function VaultDialog({ profile, onClose }: { profile: ServerProfileDoc; onClose:
     setError(null)
     try {
       await invoke('vault:deleteProfileToken', { profileId: profile.id })
+      onTokenChange(false)
       pushToast({ title: 'Stored token cleared', kind: 'info' })
       onClose()
     } catch (caught) {
@@ -224,7 +246,9 @@ function VaultDialog({ profile, onClose }: { profile: ServerProfileDoc; onClose:
       <div className="flex flex-col gap-4 px-6 py-5">
         <p className="flex items-start gap-2 rounded-xl border border-accent/30 bg-accent-soft px-3 py-2.5 text-xs text-muted">
           <ShieldCheck size={14} className="mt-0.5 shrink-0 text-accent" aria-hidden />
-          Stored in Windows DPAPI via Electron safeStorage. Never written to Firestore.
+          {vaultEncrypted === false
+            ? 'OS credential encryption is unavailable; tokens stay local in app data and are never written to Firestore.'
+            : 'Stored in the OS credential vault via Electron safeStorage. Never written to Firestore.'}
         </p>
         {error ? (
           <p role="alert" className="text-xs text-error">
@@ -267,6 +291,33 @@ export function ProfilesTab({ uid, profiles, loading, error }: ProfilesTabProps)
   const [editor, setEditor] = useState<EditorState | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<ServerProfileDoc | null>(null)
   const [vaultTarget, setVaultTarget] = useState<ServerProfileDoc | null>(null)
+  const [vaultTokens, setVaultTokens] = useState<Record<string, boolean>>({})
+
+  useEffect(() => {
+    let cancelled = false
+    if (profiles.length === 0) {
+      setVaultTokens({})
+      return
+    }
+    void Promise.all(
+      profiles.map(async (profile) => {
+        try {
+          const present = await invoke('vault:hasProfileToken', { profileId: profile.id })
+          return [profile.id, present] as const
+        } catch {
+          return [profile.id, false] as const
+        }
+      })
+    ).then((entries) => {
+      if (cancelled) return
+      const next: Record<string, boolean> = {}
+      for (const [id, present] of entries) next[id] = present
+      setVaultTokens(next)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [profiles])
 
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase()
@@ -290,8 +341,16 @@ export function ProfilesTab({ uid, profiles, loading, error }: ProfilesTabProps)
   const confirmDelete = async (): Promise<void> => {
     const fb = getFirebase()
     if (!fb || !deleteTarget) return
+    const targetId = deleteTarget.id
     try {
-      await deleteProfile(fb.db, uid, deleteTarget.id)
+      await deleteProfile(fb.db, uid, targetId)
+      await invoke('vault:deleteProfileToken', { profileId: targetId }).catch(() => undefined)
+      setVaultTokens((prev) => {
+        if (!(targetId in prev)) return prev
+        const next = { ...prev }
+        delete next[targetId]
+        return next
+      })
       pushToast({ title: 'Profile deleted', kind: 'info' })
     } catch (caught) {
       pushToast({ title: 'Delete failed', body: errorMessage(caught), kind: 'error' })
@@ -357,9 +416,15 @@ export function ProfilesTab({ uid, profiles, loading, error }: ProfilesTabProps)
                 className={profile.keepAlivePinned ? 'shrink-0 fill-accent text-accent' : 'shrink-0 text-muted/40'}
               />
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <p className="truncate text-sm font-medium">{profile.name}</p>
                   <Badge variant="accent">{MODE_LABELS[profile.connectionMode]}</Badge>
+                  {vaultTokens[profile.id] ? (
+                    <Badge variant="online" title="Device token stored in local vault">
+                      <Lock size={10} aria-hidden />
+                      Vault token
+                    </Badge>
+                  ) : null}
                 </div>
                 <p className="truncate font-mono text-2xs text-muted" title={profile.endpointUrl}>
                   {profile.endpointUrl}
@@ -389,11 +454,19 @@ export function ProfilesTab({ uid, profiles, loading, error }: ProfilesTabProps)
       )}
 
       {editor ? <ProfileEditor uid={uid} editor={editor} onClose={() => setEditor(null)} /> : null}
-      {vaultTarget ? <VaultDialog profile={vaultTarget} onClose={() => setVaultTarget(null)} /> : null}
+      {vaultTarget ? (
+        <VaultDialog
+          profile={vaultTarget}
+          onTokenChange={(hasToken) =>
+            setVaultTokens((prev) => ({ ...prev, [vaultTarget.id]: hasToken }))
+          }
+          onClose={() => setVaultTarget(null)}
+        />
+      ) : null}
       {deleteTarget ? (
         <ConfirmDialog
           title="Delete server profile?"
-          body={`“${deleteTarget.name}” will be removed from Firestore on every synced device. The local vault token is not deleted automatically.`}
+          body={`“${deleteTarget.name}” will be removed from Firestore on every synced device, and any local vault token for this profile will be cleared.`}
           confirmLabel="Delete profile"
           danger
           onCancel={() => setDeleteTarget(null)}

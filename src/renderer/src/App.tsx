@@ -1,4 +1,5 @@
-import { useEffect } from 'react'
+import { memo, useEffect } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { resolveTheme } from '@shared/theme'
 import { OrbitMark } from './components/BrandIcons'
 import { BrowserChrome } from './components/BrowserChrome'
@@ -13,8 +14,43 @@ import { ToastStack } from './components/ToastStack'
 import { Button } from './components/ui/Button'
 import { Spinner } from './components/ui/Spinner'
 import { errorMessage, hasPulseApi, invoke, subscribeEvents } from './lib/api'
+import { useCloudAuthObserver } from './lib/cloud'
 import { applyTheme, watchSystemDark } from './lib/theme'
 import { selectOverlayOpen, useShell } from './store/shell'
+
+const ThemeSync = memo(function ThemeSync() {
+  const visual = useShell(
+    useShallow((state) => ({
+      themeMode: state.settings.themeMode,
+      presetName: state.settings.presetName,
+      accentOverride: state.settings.accentOverride,
+      contrastMode: state.settings.contrastMode,
+      fontFamily: state.settings.fontFamily,
+      fontSize: state.settings.fontSize,
+      frostedGlass: state.settings.frostedGlass,
+      smoothAnimations: state.settings.smoothAnimations,
+      systemPrefersDark: state.systemPrefersDark
+    }))
+  )
+
+  useEffect(() => {
+    const theme = resolveTheme({
+      presetName: visual.presetName,
+      themeMode: visual.themeMode,
+      contrastMode: visual.contrastMode,
+      systemPrefersDark: visual.systemPrefersDark,
+      accentOverride: visual.accentOverride
+    })
+    applyTheme(theme, visual)
+  }, [visual])
+
+  return null
+})
+
+const CloudAuthSync = memo(function CloudAuthSync() {
+  useCloudAuthObserver()
+  return null
+})
 
 function BootScreen() {
   return (
@@ -46,8 +82,6 @@ function FatalCard({ message }: { message: string }) {
 export default function App() {
   const ready = useShell((state) => state.ready)
   const bootError = useShell((state) => state.bootError)
-  const settings = useShell((state) => state.settings)
-  const systemPrefersDark = useShell((state) => state.systemPrefersDark)
   const overlayOpen = useShell(selectOverlayOpen)
   const paletteOpen = useShell((state) => state.paletteOpen)
   const settingsOpen = useShell((state) => state.settingsOpen)
@@ -82,18 +116,6 @@ export default function App() {
     }
   }, [])
 
-  /* Resolve the shared theme into CSS custom properties. */
-  useEffect(() => {
-    const theme = resolveTheme({
-      presetName: settings.presetName,
-      themeMode: settings.themeMode,
-      contrastMode: settings.contrastMode,
-      systemPrefersDark,
-      accentOverride: settings.accentOverride
-    })
-    applyTheme(theme, settings)
-  }, [settings, systemPrefersDark])
-
   /* Overlay balance: true while any modal/palette/settings/phone drawer is open. */
   useEffect(() => {
     if (!ready || !hasPulseApi()) return
@@ -101,13 +123,34 @@ export default function App() {
   }, [overlayOpen, ready])
 
   if (!hasPulseApi()) {
-    return <FatalCard message="The preload bridge (window.pulse) is unavailable. Launch the app through Electron." />
+    return (
+      <>
+        <ThemeSync />
+        <FatalCard message="The preload bridge (window.pulse) is unavailable. Launch the app through Electron." />
+      </>
+    )
   }
-  if (bootError) return <FatalCard message={bootError} />
-  if (!ready) return <BootScreen />
+  if (bootError) {
+    return (
+      <>
+        <ThemeSync />
+        <FatalCard message={bootError} />
+      </>
+    )
+  }
+  if (!ready) {
+    return (
+      <>
+        <ThemeSync />
+        <BootScreen />
+      </>
+    )
+  }
 
   return (
     <div className="fixed inset-0 overflow-hidden bg-bg text-fg">
+      <ThemeSync />
+      <CloudAuthSync />
       <Stage />
       <BrowserChrome />
       <Rail />

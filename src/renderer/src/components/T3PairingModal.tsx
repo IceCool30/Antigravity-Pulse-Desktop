@@ -9,7 +9,6 @@ import { Modal } from './ui/Modal'
 
 export function T3PairingModal() {
   const closeT3 = useShell((state) => state.closeT3)
-  const pushToast = useShell((state) => state.pushToast)
   const [url, setUrl] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)

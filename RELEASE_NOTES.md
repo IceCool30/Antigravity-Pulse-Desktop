@@ -1,3 +1,23 @@
+# Antigravity Pulse Desktop v1.0.6
+
+**Antigravity Pulse Desktop v1.0.6** is a comprehensive security, stability, and performance update covering permission isolation, Phone Bridge & OAuth hardening, Pulse Browser reliability, in-app auto-updating, and shell responsiveness.
+
+Existing v1.0.2+ installations can update directly in-app via **Settings → System → Check now**.
+
+## What's new in 1.0.6
+
+- **Security & Privacy Hardening**:
+  - Camera, microphone, and clipboard-read permissions are no longer auto-granted to arbitrary origins — sensitive permissions now require HTTPS/localhost and explicit per-origin user approval.
+  - Enforced strict Content-Security-Policy on the desktop shell, IPC sender verification, masked Phone Bridge tokens in renderer state, active WebSocket revocation when rotating pairing tokens, hardened Google/OAuth popup & SSRF validation, and safer OIDC verification.
+- **Reliability & UX Fixes**:
+  - Fixed in-app **Install & restart** updates being blocked when **Close to tray** is enabled, and added accurate SemVer pre-release comparison.
+  - Fixed Pulse Browser crashed-tab reload recovery, multi-tab session restoration, bare-domain address bar navigation, and `Ctrl+F` Find bar visibility above native views.
+  - Fixed single-line notifications falling back to red error toasts, Zen Dock opening reliably from Command Palette without Windows maximized-edge clipping, Google Sign-In browser confirmation (`ERR_CONNECTION_RESET`), and persistent Cloud Sync auth status across workspaces.
+- **Performance**:
+  - Eliminated 4-second full-shell re-renders and non-theme CSS variable rewrites, throttled window resize layout IPC, precomputed session request headers, paused tray/minimized metrics polling, and lazy-loaded optional monospace fonts.
+
+---
+
 # Antigravity Pulse Desktop v1.0.5
 
 The newest desktop release — an all-in-one OLED developer workspace hub with shared Firebase cloud

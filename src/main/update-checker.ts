@@ -1,29 +1,9 @@
 import { net } from 'electron'
 import type { UpdateStatus } from '@shared/ipc'
 import { DEVELOPER } from '@shared/workspaces'
+import { isNewerVersion } from './app-updater'
 
 const RELEASE_API = `https://api.github.com/repos/${DEVELOPER.github}/Antigravity-Pulse-Desktop/releases/latest`
-
-function parseVersion(version: string): number[] {
-  return version
-    .replace(/^v/i, '')
-    .split(/[.+-]/)
-    .map((part) => Number.parseInt(part, 10))
-    .map((part) => (Number.isFinite(part) ? part : 0))
-}
-
-function isNewer(latest: string, current: string): boolean {
-  const left = parseVersion(latest)
-  const right = parseVersion(current)
-  const length = Math.max(left.length, right.length)
-  for (let index = 0; index < length; index += 1) {
-    const a = left[index] ?? 0
-    const b = right[index] ?? 0
-    if (a > b) return true
-    if (a < b) return false
-  }
-  return false
-}
 
 export async function checkForUpdates(currentVersion: string): Promise<UpdateStatus> {
   try {
@@ -50,7 +30,7 @@ export async function checkForUpdates(currentVersion: string): Promise<UpdateSta
     if (!tag) {
       return { state: 'error', message: 'Release metadata was incomplete.', checkedAt: Date.now() }
     }
-    if (isNewer(tag, currentVersion)) {
+    if (isNewerVersion(tag, currentVersion)) {
       return { state: 'available', latestVersion: tag, url, checkedAt: Date.now() }
     }
     return { state: 'current', latestVersion: tag, url, checkedAt: Date.now() }

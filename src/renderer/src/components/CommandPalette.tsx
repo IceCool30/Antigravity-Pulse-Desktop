@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import {
   Cloud,
@@ -33,6 +33,8 @@ interface PaletteItem {
   run: () => void
 }
 
+const PALETTE_GROUPS: readonly PaletteItem['group'][] = ['Workspaces', 'Actions', 'Resume']
+
 export function CommandPalette() {
   const closePalette = useShell((state) => state.closePalette)
   const openSettings = useShell((state) => state.openSettings)
@@ -40,12 +42,13 @@ export function CommandPalette() {
   const toggleZen = useShell((state) => state.toggleZen)
   const setSplitRatio = useShell((state) => state.setSplitRatio)
   const commitSplitRatio = useShell((state) => state.commitSplitRatio)
-  const settings = useShell((state) => state.settings)
+  const lastUrls = useShell((state) => state.settings.lastUrls)
   const pushToast = useShell((state) => state.pushToast)
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState(0)
   const panelRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  const listboxId = useId()
   useDialogBehavior(panelRef, closePalette)
 
   const items = useMemo<PaletteItem[]>(() => {
@@ -183,7 +186,7 @@ export function CommandPalette() {
         }
       }
     ]
-    const resume: PaletteItem[] = Object.entries(settings.lastUrls)
+    const resume: PaletteItem[] = Object.entries(lastUrls)
       .filter(([id]) => isWorkspaceId(id))
       .slice(0, 3)
       .map(([id, url]) => {
@@ -206,7 +209,7 @@ export function CommandPalette() {
       })
     return [...workspaces, ...actions, ...resume]
   }, [
-    settings.lastUrls,
+    lastUrls,
     openSettings,
     togglePhone,
     toggleZen,
@@ -215,14 +218,24 @@ export function CommandPalette() {
     pushToast
   ])
 
-  const filtered = useMemo(() => {
+  const { filtered, groupedFiltered } = useMemo(() => {
     const scored = items
       .map((item) => ({ item, score: fuzzyScore(query, `${item.label} ${item.keywords}`) }))
       .filter((entry) => entry.score >= 0)
     scored.sort((a, b) => b.score - a.score)
     // Display order is grouped; keyboard navigation must follow the same order.
-    const groups: PaletteItem['group'][] = ['Workspaces', 'Actions', 'Resume']
-    return groups.flatMap((group) => scored.filter((entry) => entry.item.group === group).map((entry) => entry.item))
+    const flat: PaletteItem[] = []
+    const grouped: { group: PaletteItem['group']; entries: { item: PaletteItem; index: number }[] }[] = []
+    for (const group of PALETTE_GROUPS) {
+      const entries: { item: PaletteItem; index: number }[] = []
+      for (const entry of scored) {
+        if (entry.item.group !== group) continue
+        entries.push({ item: entry.item, index: flat.length })
+        flat.push(entry.item)
+      }
+      if (entries.length > 0) grouped.push({ group, entries })
+    }
+    return { filtered: flat, groupedFiltered: grouped }
   }, [items, query])
 
   useEffect(() => {
@@ -230,6 +243,8 @@ export function CommandPalette() {
   }, [query])
 
   const clampedSelected = Math.min(selected, Math.max(0, filtered.length - 1))
+  const activeOption = filtered[clampedSelected]
+  const activeOptionId = activeOption ? `${listboxId}-${activeOption.id}` : undefined
 
   useEffect(() => {
     const node = listRef.current?.querySelector<HTMLElement>(`[data-index="${clampedSelected}"]`)
@@ -240,8 +255,6 @@ export function CommandPalette() {
     closePalette()
     item.run()
   }
-
-  const groups: PaletteItem['group'][] = ['Workspaces', 'Actions', 'Resume']
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex justify-center pt-[14vh]">
@@ -263,6 +276,12 @@ export function CommandPalette() {
         <div className="flex items-center gap-3 border-b border-line px-4">
           <Search size={16} className="shrink-0 text-muted" aria-hidden />
           <input
+            role="combobox"
+            aria-expanded={true}
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
+            aria-autocomplete="list"
+            autoFocus
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={(event) => {
@@ -290,50 +309,52 @@ export function CommandPalette() {
           />
         </div>
 
-        <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto p-2" role="listbox" aria-label="Commands">
+        <div
+          id={listboxId}
+          ref={listRef}
+          className="min-h-0 flex-1 overflow-y-auto p-2"
+          role="listbox"
+          aria-label="Commands"
+        >
           {filtered.length === 0 ? (
             <p className="px-3 py-8 text-center text-sm text-muted">
               No matches for “{query}”.
             </p>
           ) : (
-            groups.map((group) => {
-              const groupItems = filtered.filter((item) => item.group === group)
-              if (groupItems.length === 0) return null
-              return (
-                <div key={group}>
-                  <p className="px-3 pb-1 pt-2 text-2xs font-semibold uppercase tracking-[0.08em] text-muted">
-                    {group}
-                  </p>
-                  {groupItems.map((item) => {
-                    const index = filtered.indexOf(item)
-                    const isSelected = index === clampedSelected
-                    return (
-                      <div
-                        key={item.id}
-                        role="option"
-                        aria-selected={isSelected}
-                        data-index={index}
-                        onMouseEnter={() => setSelected(index)}
-                        onClick={() => runItem(item)}
-                        className={`relative flex h-10 cursor-pointer items-center gap-3 rounded-[10px] px-3 ${
-                          isSelected ? 'bg-accent-soft' : ''
-                        }`}
-                      >
-                        {isSelected ? (
-                          <span
-                            aria-hidden
-                            className="absolute left-0 top-1/2 h-5 w-[2px] -translate-y-1/2 rounded-full bg-accent"
-                          />
-                        ) : null}
-                        <span className={isSelected ? 'text-accent' : 'text-muted'}>{item.icon}</span>
-                        <span className="min-w-0 flex-1 truncate text-sm">{item.label}</span>
-                        {item.hint ? <Kbd>{item.hint}</Kbd> : null}
-                      </div>
-                    )
-                  })}
-                </div>
-              )
-            })
+            groupedFiltered.map(({ group, entries }) => (
+              <div key={group}>
+                <p className="px-3 pb-1 pt-2 text-2xs font-semibold uppercase tracking-[0.08em] text-muted">
+                  {group}
+                </p>
+                {entries.map(({ item, index }) => {
+                  const isSelected = index === clampedSelected
+                  return (
+                    <div
+                      key={item.id}
+                      id={`${listboxId}-${item.id}`}
+                      role="option"
+                      aria-selected={isSelected}
+                      data-index={index}
+                      onMouseEnter={() => setSelected(index)}
+                      onClick={() => runItem(item)}
+                      className={`relative flex h-10 cursor-pointer items-center gap-3 rounded-[10px] px-3 ${
+                        isSelected ? 'bg-accent-soft' : ''
+                      }`}
+                    >
+                      {isSelected ? (
+                        <span
+                          aria-hidden
+                          className="absolute left-0 top-1/2 h-5 w-[2px] -translate-y-1/2 rounded-full bg-accent"
+                        />
+                      ) : null}
+                      <span className={isSelected ? 'text-accent' : 'text-muted'}>{item.icon}</span>
+                      <span className="min-w-0 flex-1 truncate text-sm">{item.label}</span>
+                      {item.hint ? <Kbd>{item.hint}</Kbd> : null}
+                    </div>
+                  )
+                })}
+              </div>
+            ))
           )}
         </div>
 

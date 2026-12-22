@@ -13,7 +13,7 @@ const script = buildBrowserCompatScript({
 })
 
 try {
-  void webFrame.executeJavaScript(script, true).catch(() => {
+  void webFrame.executeJavaScript(script, false).catch(() => {
     /* ignore navigation-race frames */
   })
 } catch {

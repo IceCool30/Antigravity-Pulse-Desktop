@@ -1,12 +1,34 @@
 import type { ResolvedTheme } from '@shared/theme'
 import { resolveWorkspaceFont, type Settings } from '@shared/settings'
 
+export type ThemeVisualSettings = Pick<
+  Settings,
+  'fontFamily' | 'fontSize' | 'frostedGlass' | 'smoothAnimations'
+>
+
+const loadedOptionalFonts = new Set<string>()
+
+function ensureFontLoaded(fontFamily: Settings['fontFamily']): void {
+  if (fontFamily === 'Fira Code' && !loadedOptionalFonts.has('Fira Code')) {
+    loadedOptionalFonts.add('Fira Code')
+    void import('@fontsource-variable/fira-code').catch(() => {
+      loadedOptionalFonts.delete('Fira Code')
+    })
+  } else if (fontFamily === 'Roboto Mono' && !loadedOptionalFonts.has('Roboto Mono')) {
+    loadedOptionalFonts.add('Roboto Mono')
+    void import('@fontsource-variable/roboto-mono').catch(() => {
+      loadedOptionalFonts.delete('Roboto Mono')
+    })
+  }
+}
+
 /**
  * Writes the resolved theme onto document.documentElement as CSS custom
  * properties. styles.css maps these into Tailwind tokens, so the whole UI
  * re-themes without a remount.
  */
-export function applyTheme(theme: ResolvedTheme, settings: Settings): void {
+export function applyTheme(theme: ResolvedTheme, settings: ThemeVisualSettings): void {
+  ensureFontLoaded(settings.fontFamily)
   const root = document.documentElement
   const vars: Record<string, string> = {
     '--bg': theme.background,

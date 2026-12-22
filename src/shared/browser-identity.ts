@@ -1,3 +1,5 @@
+import { GOOGLE_ACCOUNTS_HOST_PATTERN } from './validation'
+
 /**
  * Genuine desktop Chrome identity helpers shared by Electron sessions,
  * sandboxed browser-compat preloads, and unit tests.
@@ -100,12 +102,12 @@ export function buildHighEntropyClientHintHeaders(options: IdentityOptions = {})
 export function isGoogleIdentityUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl)
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
+    if (parsed.protocol !== 'https:') return false
     const host = parsed.hostname.toLowerCase()
     return (
       host === 'google.com' ||
       host.endsWith('.google.com') ||
-      host.startsWith('accounts.google.') ||
+      GOOGLE_ACCOUNTS_HOST_PATTERN.test(host) ||
       host === 'googleapis.com' ||
       host.endsWith('.googleapis.com') ||
       host === 'gstatic.com' ||
@@ -117,13 +119,88 @@ export function isGoogleIdentityUrl(rawUrl: string): boolean {
   }
 }
 
-function findHeaderKey(headers: Record<string, string>, targetLower: string): string | undefined {
-  return Object.keys(headers).find((key) => key.toLowerCase() === targetLower)
-}
+export type SessionHeaderApplier = (
+  requestHeaders: Record<string, string>,
+  url: string
+) => Record<string, string>
 
-function deleteHeaderInsensitive(headers: Record<string, string>, targetLower: string): void {
-  for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === targetLower) delete headers[key]
+/**
+ * Precomputes static Chrome identity and Client Hint header tables once per
+ * session and mutates outgoing `requestHeaders` in a single O(N) pass.
+ */
+export function createSessionHeaderApplier(options: IdentityOptions = {}): SessionHeaderApplier {
+  const ua = buildBrowserUserAgent(options.platform, options.chromeVersion)
+  const lowEntropyEntries = Object.entries(buildClientHintHeaders(options))
+  const highEntropyEntries = Object.entries(buildHighEntropyClientHintHeaders(options))
+
+  const lowCanonicalByLower = new Map<string, string>()
+  for (const [name] of lowEntropyEntries) {
+    lowCanonicalByLower.set(name.toLowerCase(), name)
+  }
+
+  const highCanonicalByLower = new Map<string, string>()
+  const highEntriesWithLower: Array<[string, string, string]> = []
+  for (const [name, value] of highEntropyEntries) {
+    const lower = name.toLowerCase()
+    highCanonicalByLower.set(lower, name)
+    highEntriesWithLower.push([lower, name, value])
+  }
+
+  return (requestHeaders: Record<string, string>, url: string): Record<string, string> => {
+    const isHttps = /^https:\/\//i.test(url)
+    const isGoogle = isHttps && isGoogleIdentityUrl(url)
+
+    let acceptLangKey: string | undefined
+    let acceptLangValue: string | undefined
+    const seenHighEntropy = new Set<string>()
+
+    for (const key of Object.keys(requestHeaders)) {
+      const lower = key.toLowerCase()
+      if (lower === 'user-agent') {
+        if (key !== 'User-Agent') delete requestHeaders[key]
+        continue
+      }
+      if (lower === 'accept-language') {
+        if (acceptLangKey === undefined) {
+          acceptLangKey = key
+          acceptLangValue = requestHeaders[key]
+        } else {
+          delete requestHeaders[key]
+        }
+        continue
+      }
+      const lowCanonical = lowCanonicalByLower.get(lower)
+      if (lowCanonical !== undefined) {
+        if (key !== lowCanonical) delete requestHeaders[key]
+        continue
+      }
+      const highCanonical = highCanonicalByLower.get(lower)
+      if (highCanonical !== undefined) {
+        seenHighEntropy.add(lower)
+        if (isHttps && key !== highCanonical) delete requestHeaders[key]
+      }
+    }
+
+    requestHeaders['User-Agent'] = ua
+
+    if (!acceptLangKey || acceptLangValue?.trim() === 'en-US') {
+      if (acceptLangKey && acceptLangKey !== 'Accept-Language') delete requestHeaders[acceptLangKey]
+      requestHeaders['Accept-Language'] = DEFAULT_ACCEPT_LANGUAGE
+    }
+
+    for (const [headerName, headerValue] of lowEntropyEntries) {
+      requestHeaders[headerName] = headerValue
+    }
+
+    if (isHttps) {
+      for (const [lower, headerName, headerValue] of highEntriesWithLower) {
+        if (isGoogle || seenHighEntropy.has(lower)) {
+          requestHeaders[headerName] = headerValue
+        }
+      }
+    }
+
+    return requestHeaders
   }
 }
 
@@ -136,36 +213,7 @@ export function applyBrowserRequestHeaders(
   url: string,
   options: IdentityOptions = {}
 ): Record<string, string> {
-  const next: Record<string, string> = { ...requestHeaders }
-  const ua = buildBrowserUserAgent(options.platform, options.chromeVersion)
-  const lowEntropy = buildClientHintHeaders(options)
-  const highEntropy = buildHighEntropyClientHintHeaders(options)
-  const isGoogle = isGoogleIdentityUrl(url)
-
-  deleteHeaderInsensitive(next, 'user-agent')
-  next['User-Agent'] = ua
-
-  const langKey = findHeaderKey(next, 'accept-language')
-  if (!langKey || next[langKey]?.trim() === 'en-US') {
-    if (langKey && langKey !== 'Accept-Language') delete next[langKey]
-    next['Accept-Language'] = DEFAULT_ACCEPT_LANGUAGE
-  }
-
-  for (const [headerName, headerValue] of Object.entries(lowEntropy)) {
-    deleteHeaderInsensitive(next, headerName.toLowerCase())
-    next[headerName] = headerValue
-  }
-
-  for (const [headerName, headerValue] of Object.entries(highEntropy)) {
-    const lower = headerName.toLowerCase()
-    const hadHeader = findHeaderKey(next, lower) !== undefined
-    if (isGoogle || hadHeader) {
-      deleteHeaderInsensitive(next, lower)
-      next[headerName] = headerValue
-    }
-  }
-
-  return next
+  return createSessionHeaderApplier(options)({ ...requestHeaders }, url)
 }
 
 /**

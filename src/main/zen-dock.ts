@@ -4,14 +4,17 @@ import {
   screen,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
-  type Rectangle
+  type Rectangle,
+  type WebContents
 } from 'electron'
 import { promises as fs } from 'node:fs'
 import { join } from 'node:path'
+import { escapeHtml } from '@shared/html'
 import { WORKSPACES, type WorkspaceId } from '@shared/workspaces'
 import {
   DEFAULT_ZEN_DOCK_POSITION,
   ZEN_DOCK_COLLAPSED,
+  ZEN_DOCK_EXPANDED,
   sanitizeDockPosition,
   zenDockFractions,
   zenDockRect,
@@ -23,6 +26,7 @@ import { publish } from './events'
 export interface ZenDockOptions {
   getMainWindow: () => BrowserWindow | null
   userDataPath: string
+  isQuitting?: () => boolean
 }
 
 const POSITION_FILE = 'zen-dock.json'
@@ -41,21 +45,8 @@ let dragOrigin: ZenDockPosition | null = null
 let saveTimer: NodeJS.Timeout | null = null
 let hideTimer: NodeJS.Timeout | null = null
 
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (character) => {
-    switch (character) {
-      case '&':
-        return '&amp;'
-      case '<':
-        return '&lt;'
-      case '>':
-        return '&gt;'
-      case '"':
-        return '&quot;'
-      default:
-        return '&#39;'
-    }
-  })
+export function getZenDockWebContents(): WebContents | null {
+  return dock && !dock.isDestroyed() ? dock.webContents : null
 }
 
 function workspaceMarkup(): string {
@@ -223,11 +214,24 @@ function dockHtml(): string {
 </script></body></html>`
 }
 
-function availableBounds(bounds: ZenDockRect): ZenDockRect {
+function intersectRects(a: ZenDockRect, b: ZenDockRect): ZenDockRect {
+  const left = Math.max(a.x, b.x)
+  const top = Math.max(a.y, b.y)
+  const right = Math.min(a.x + a.width, b.x + b.width)
+  const bottom = Math.min(a.y + a.height, b.y + b.height)
+  if (right <= left || bottom <= top) return b
+  return { x: left, y: top, width: right - left, height: bottom - top }
+}
+
+function availableBounds(): ZenDockRect {
   const main = options?.getMainWindow()
   if (main && !main.isDestroyed()) {
-    const rect = main.getBounds()
-    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+    const content = main.getContentBounds()
+    const work = screen.getDisplayMatching(main.getBounds()).workArea
+    return intersectRects(
+      { x: content.x, y: content.y, width: content.width, height: content.height },
+      { x: work.x, y: work.y, width: work.width, height: work.height }
+    )
   }
   const work = screen.getPrimaryDisplay().workArea
   return { x: work.x, y: work.y, width: work.width, height: work.height }
@@ -235,7 +239,7 @@ function availableBounds(bounds: ZenDockRect): ZenDockRect {
 
 function currentBounds(): ZenDockRect {
   const rect = dock?.getBounds()
-  return rect ? { ...rect } : availableBounds({ x: 0, y: 0, width: 0, height: 0 })
+  return rect ? { ...rect } : availableBounds()
 }
 
 function clampToArea(rect: ZenDockRect, area: ZenDockRect): ZenDockRect {
@@ -246,17 +250,31 @@ function clampToArea(rect: ZenDockRect, area: ZenDockRect): ZenDockRect {
   }
 }
 
-function applyBounds(): void {
-  // Never fight a live drag by re-applying the persisted position/size.
-  if (!dock || dock.isDestroyed() || dragOrigin) return
-  const rect = currentBounds()
-  const area = availableBounds(rect)
-  const target = clampToArea(zenDockRect(area, expanded, position), area)
+function setDockBoundsSafe(target: ZenDockRect): void {
+  if (!dock || dock.isDestroyed()) return
+  const rounded: Rectangle = {
+    x: Math.round(target.x),
+    y: Math.round(target.y),
+    width: Math.round(target.width),
+    height: Math.round(target.height)
+  }
   try {
-    dock.setBounds(target as Rectangle)
+    // On Windows with fractional DPI scaling, toggling resizable around
+    // intentional setBounds calls avoids Chromium drifting the window size.
+    dock.setResizable(true)
+    dock.setBounds(rounded)
+    dock.setResizable(false)
   } catch {
     /* window may be closing */
   }
+}
+
+function applyBounds(): void {
+  // Never fight a live drag by re-applying the persisted position/size.
+  if (!dock || dock.isDestroyed() || dragOrigin) return
+  const area = availableBounds()
+  const target = clampToArea(zenDockRect(area, expanded, position), area)
+  setDockBoundsSafe(target)
 }
 
 function canShowDock(): boolean {
@@ -297,7 +315,7 @@ export async function flushZenDock(): Promise<void> {
 function sendState(): void {
   if (!dock || dock.isDestroyed()) return
   const rect = currentBounds()
-  const area = availableBounds(rect)
+  const area = availableBounds()
   dock.webContents.send('zen-dock:state', {
     activeId,
     zen: zenActive,
@@ -307,7 +325,9 @@ function sendState(): void {
 }
 
 function showDock(): void {
-  if (!dock || dock.isDestroyed() || !canShowDock()) return
+  if (!zenActive || overlayVisible || !canShowDock()) return
+  if (!dock || dock.isDestroyed()) ensureDock()
+  if (!dock || dock.isDestroyed()) return
   applyBounds()
   dock.showInactive()
   sendState()
@@ -326,8 +346,8 @@ function ensureDock(): BrowserWindow {
   if (dock && !dock.isDestroyed()) return dock
   const main = options?.getMainWindow() ?? null
   dock = new BrowserWindow({
-    width: 46,
-    height: 46,
+    width: ZEN_DOCK_COLLAPSED.width,
+    height: ZEN_DOCK_COLLAPSED.height,
     x: 0,
     y: 0,
     frame: false,
@@ -347,11 +367,19 @@ function ensureDock(): BrowserWindow {
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
+      webviewTag: false,
       spellcheck: false
     }
   })
   dock.on('closed', () => {
     dock = null
+  })
+  dock.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  dock.webContents.on('will-navigate', (event) => {
+    event.preventDefault()
+  })
+  dock.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault()
   })
   dock.webContents.on('did-finish-load', () => sendState())
   dock.on('blur', () => {
@@ -359,8 +387,8 @@ function ensureDock(): BrowserWindow {
     hideTimer = setTimeout(() => {
       hideTimer = null
       if (!zenActive) return
-      const main = options?.getMainWindow()
-      const mainFocused = Boolean(main && !main.isDestroyed() && main.isFocused())
+      const mainWin = options?.getMainWindow()
+      const mainFocused = Boolean(mainWin && !mainWin.isDestroyed() && mainWin.isFocused())
       const dockFocused = Boolean(dock && !dock.isDestroyed() && dock.isFocused())
       if (!mainFocused && !dockFocused) hideDock()
     }, 80)
@@ -412,6 +440,7 @@ function attachWindowListeners(main: BrowserWindow): void {
 }
 
 export async function installZenDock(opts: ZenDockOptions): Promise<void> {
+  if (opts.isQuitting?.()) return
   options = opts
   try {
     const text = await fs.readFile(join(opts.userDataPath, POSITION_FILE), 'utf8')
@@ -419,16 +448,19 @@ export async function installZenDock(opts: ZenDockOptions): Promise<void> {
   } catch {
     position = { ...DEFAULT_ZEN_DOCK_POSITION }
   }
+  if (opts.isQuitting?.() || options !== opts) return
+
   try {
     await fs.writeFile(join(opts.userDataPath, HTML_FILE), dockHtml(), 'utf8')
   } catch {
     /* dock will stay hidden if the file cannot be written */
   }
+  if (opts.isQuitting?.() || options !== opts) return
 
   ipcMain.handle('zen-dock:state', (event) => {
     if (!fromDock(event)) throw new Error('Unauthorized Zen dock request.')
     const rect = currentBounds()
-    const area = availableBounds(rect)
+    const area = availableBounds()
     return { activeId, zen: zenActive, edge: rect.x <= area.x + 2, expanded }
   })
   ipcMain.handle('zen-dock:exit', (event) => {
@@ -452,23 +484,24 @@ export async function installZenDock(opts: ZenDockOptions): Promise<void> {
   ipcMain.on('zen-dock:drag-move', (event, dx: unknown, dy: unknown) => {
     if (!fromDock(event) || !dragOrigin || !dock || dock.isDestroyed()) return
     if (typeof dx !== 'number' || typeof dy !== 'number' || !Number.isFinite(dx) || !Number.isFinite(dy)) return
-    const rect = currentBounds()
-    const area = availableBounds(rect)
+    const size = expanded ? ZEN_DOCK_EXPANDED : ZEN_DOCK_COLLAPSED
+    const area = availableBounds()
     const next = clampToArea(
-      { ...rect, x: dragOrigin.x + Math.round(dx), y: dragOrigin.y + Math.round(dy) },
+      {
+        x: dragOrigin.x + Math.round(dx),
+        y: dragOrigin.y + Math.round(dy),
+        width: size.width,
+        height: size.height
+      },
       area
     )
-    try {
-      dock.setPosition(Math.round(next.x), Math.round(next.y))
-    } catch {
-      /* window may be closing */
-    }
+    setDockBoundsSafe(next)
   })
   ipcMain.on('zen-dock:end-drag', (event) => {
     if (!fromDock(event)) return
     dragOrigin = null
     const rect = currentBounds()
-    const area = availableBounds(rect)
+    const area = availableBounds()
     // Normalize against the collapsed handle size so a drag performed while
     // the panel was expanded still restores to the same spot.
     const collapsed = { ...rect, width: ZEN_DOCK_COLLAPSED.width, height: ZEN_DOCK_COLLAPSED.height }

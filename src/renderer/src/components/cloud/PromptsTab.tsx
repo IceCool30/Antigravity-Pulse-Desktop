@@ -151,6 +151,7 @@ export function PromptsTab({ uid, prompts, loading, error }: PromptsTabProps) {
     return prompts.filter(
       (prompt) =>
         prompt.title.toLowerCase().includes(needle) ||
+        prompt.promptText.toLowerCase().includes(needle) ||
         prompt.rolePersona.toLowerCase().includes(needle) ||
         prompt.preferredModel.toLowerCase().includes(needle)
     )
@@ -244,10 +245,12 @@ export function PromptsTab({ uid, prompts, loading, error }: PromptsTabProps) {
                   </IconButton>
                 </span>
               </div>
-              <div className="mt-2 flex flex-wrap gap-1.5">
-                <Badge variant="accent">{prompt.rolePersona}</Badge>
-                <Badge>{prompt.preferredModel}</Badge>
-              </div>
+              {prompt.rolePersona.trim() || prompt.preferredModel.trim() ? (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {prompt.rolePersona.trim() ? <Badge variant="accent">{prompt.rolePersona}</Badge> : null}
+                  {prompt.preferredModel.trim() ? <Badge>{prompt.preferredModel}</Badge> : null}
+                </div>
+              ) : null}
               <p className="mt-3 line-clamp-4 whitespace-pre-wrap text-xs text-muted">
                 {prompt.promptText}
               </p>

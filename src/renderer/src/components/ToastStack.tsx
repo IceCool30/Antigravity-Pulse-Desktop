@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react'
 import { useShell, type Toast } from '../store/shell'
 
@@ -32,7 +33,7 @@ function ToastCard({ toast }: { toast: Toast }) {
 }
 
 /** Fixed stack — never shifts layout. Max 4 toasts, auto-dismiss after 5s. */
-export function ToastStack() {
+export const ToastStack = memo(function ToastStack() {
   const toasts = useShell((state) => state.toasts)
   return (
     <div
@@ -45,4 +46,4 @@ export function ToastStack() {
       ))}
     </div>
   )
-}
+})

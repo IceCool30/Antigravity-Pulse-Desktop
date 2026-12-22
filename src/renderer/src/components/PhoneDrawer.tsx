@@ -5,7 +5,6 @@ import {
   Bell,
   Copy,
   Fingerprint,
-  KeyRound,
   MonitorSmartphone,
   Play,
   QrCode,
@@ -53,14 +52,14 @@ function DeviceRow({ device, now }: { device: BridgeDevice; now: number }) {
 export function PhoneDrawer() {
   const zen = useShell((state) => state.zen)
   const bridge = useShell((state) => state.bridge)
-  const settings = useShell((state) => state.settings)
+  const bridgePort = useShell((state) => state.settings.bridgePort)
   const closePhone = useShell((state) => state.closePhone)
   const patchSettings = useShell((state) => state.patchSettings)
   const pushToast = useShell((state) => state.pushToast)
   const panelRef = useRef<HTMLDivElement>(null)
   useDialogBehavior(panelRef, closePhone)
 
-  const [portDraft, setPortDraft] = useState(String(settings.bridgePort))
+  const [portDraft, setPortDraft] = useState(String(bridgePort))
   const [portError, setPortError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [confirmRegen, setConfirmRegen] = useState(false)
@@ -71,8 +70,8 @@ export function PhoneDrawer() {
   const starting = bridge?.starting === true
 
   useEffect(() => {
-    setPortDraft(String(settings.bridgePort))
-  }, [settings.bridgePort])
+    setPortDraft(String(bridgePort))
+  }, [bridgePort])
 
   useEffect(() => {
     if (devices.length === 0) return
@@ -80,10 +79,23 @@ export function PhoneDrawer() {
     return () => clearInterval(timer)
   }, [devices.length])
 
-  const copy = async (text: string, label: string): Promise<void> => {
+  const copyAddress = async (text: string): Promise<void> => {
     try {
       await invoke('app:copy', { text })
-      pushToast({ title: `${label} copied`, body: 'Keep it private — it contains the pairing token.', kind: 'success' })
+      pushToast({ title: 'Address copied', kind: 'success' })
+    } catch (caught) {
+      pushToast({ title: 'Copy failed', body: errorMessage(caught), kind: 'error' })
+    }
+  }
+
+  const copyPairingLink = async (kind: 'deepLink' | 'fallbackUrl'): Promise<void> => {
+    try {
+      await invoke(kind === 'deepLink' ? 'bridge:copyDeepLink' : 'bridge:copyFallbackUrl', undefined)
+      pushToast({
+        title: kind === 'deepLink' ? 'Deep link copied' : 'Fallback URL copied',
+        body: 'Keep it private — it contains the pairing token.',
+        kind: 'success'
+      })
     } catch (caught) {
       pushToast({ title: 'Copy failed', body: errorMessage(caught), kind: 'error' })
     }
@@ -107,10 +119,16 @@ export function PhoneDrawer() {
       return
     }
     setPortError(null)
+    if (!running) {
+      patchSettings({ bridgePort: port })
+      pushToast({ title: `Bridge port set to ${port}`, kind: 'success' })
+      return
+    }
     setBusy(true)
     try {
-      patchSettings({ bridgePort: port })
       await invoke('bridge:restart', { port })
+      patchSettings({ bridgePort: port })
+      pushToast({ title: `Bridge restarted on port ${port}`, kind: 'success' })
     } catch (caught) {
       pushToast({ title: 'Bridge restart failed', body: errorMessage(caught), kind: 'error' })
     } finally {
@@ -137,9 +155,7 @@ export function PhoneDrawer() {
     )
   }
 
-  const safeDeepLink = bridge?.deepLink
-    ? bridge.deepLink.replace(/token=[^&]*/, `token=${bridge.tokenPreview}`)
-    : null
+  const safeDeepLink = bridge?.deepLink ?? null
 
   return createPortal(
     <div className="fixed inset-0 z-50">
@@ -216,7 +232,7 @@ export function PhoneDrawer() {
                 />
               </Field>
               <Button variant="ghost" className="mb-0.5" disabled={busy} onClick={() => void applyPort()}>
-                Apply & restart
+                {running ? 'Apply & restart' : 'Save port'}
               </Button>
             </div>
 
@@ -241,7 +257,7 @@ export function PhoneDrawer() {
                     />
                   </span>
                   {safeDeepLink ? (
-                    <p className="max-w-full truncate font-mono text-2xs text-muted" title="Deep link (token hidden)">
+                    <p className="max-w-full truncate font-mono text-2xs text-muted" title="Deep link (token redacted)">
                       {safeDeepLink}
                     </p>
                   ) : null}
@@ -264,8 +280,8 @@ export function PhoneDrawer() {
               <ol className="mt-2 flex flex-col gap-1.5 text-xs text-muted">
                 {[
                   'Join the same Wi-Fi network, or connect both devices over Tailscale.',
-                  'Scan the QR code with the Android app’s pairing screen.',
-                  'Approve the token on this desktop to finish pairing.'
+                  'Scan the QR code or open the pairing link in the Android app.',
+                  'Your phone connects directly using the embedded 256-bit pairing token.'
                 ].map((step, index) => (
                   <li key={step} className="flex items-start gap-2.5">
                     <span className="grid h-5 w-5 shrink-0 place-items-center rounded-full bg-accent-soft font-mono text-2xs text-accent">
@@ -298,7 +314,7 @@ export function PhoneDrawer() {
                       <IconButton
                         label={`Copy ${entry.label} address`}
                         size="sm"
-                        onClick={() => void copy(`http://${entry.address}:${bridge.port}`, 'Address')}
+                        onClick={() => void copyAddress(`http://${entry.address}:${bridge.port}`)}
                       >
                         <Copy size={13} aria-hidden />
                       </IconButton>
@@ -336,7 +352,7 @@ export function PhoneDrawer() {
                   size="sm"
                   icon={<Copy size={12} aria-hidden />}
                   disabled={!bridge?.deepLink}
-                  onClick={() => bridge?.deepLink && void copy(bridge.deepLink, 'Deep link')}
+                  onClick={() => void copyPairingLink('deepLink')}
                 >
                   Copy deep link
                 </Button>
@@ -345,7 +361,7 @@ export function PhoneDrawer() {
                   size="sm"
                   icon={<Copy size={12} aria-hidden />}
                   disabled={!bridge?.fallbackUrl}
-                  onClick={() => bridge?.fallbackUrl && void copy(bridge.fallbackUrl, 'Fallback URL')}
+                  onClick={() => void copyPairingLink('fallbackUrl')}
                 >
                   Copy fallback URL
                 </Button>
@@ -394,8 +410,8 @@ export function PhoneDrawer() {
               </Button>
               <p className="flex items-start gap-2 text-2xs text-muted">
                 <Wifi size={13} className="mt-0.5 shrink-0" aria-hidden />
-                If pairing fails, allow port {bridge?.port ?? settings.bridgePort} through Windows
-                Firewall for private networks.
+                If pairing fails, allow port {bridge?.port ?? bridgePort} through Windows Firewall
+                for private networks.
               </p>
               <p className="flex items-start gap-2 text-2xs text-muted">
                 <ShieldCheck size={13} className="mt-0.5 shrink-0 text-accent" aria-hidden />

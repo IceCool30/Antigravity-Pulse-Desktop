@@ -51,6 +51,7 @@ export function SplitDivider({ rect, contentLeft, contentWidth }: SplitDividerPr
 
   const onPointerDown = (event: ReactPointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0) return
+    event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
     draggingRef.current = true
     setDragging(true)
@@ -77,6 +78,18 @@ export function SplitDivider({ rect, contentLeft, contentWidth }: SplitDividerPr
     commitSplitRatio()
   }
 
+  const cancelDrag = (): void => {
+    if (!draggingRef.current) return
+    draggingRef.current = false
+    setDragging(false)
+    document.body.style.cursor = ''
+    if (frameRef.current !== null) {
+      cancelAnimationFrame(frameRef.current)
+      frameRef.current = null
+    }
+    pendingRef.current = null
+  }
+
   const nudge = (delta: number): void => {
     setSplitRatio(clampSplitRatio(splitRatio + delta, contentWidth))
     commitSplitRatio()
@@ -96,7 +109,7 @@ export function SplitDivider({ rect, contentLeft, contentWidth }: SplitDividerPr
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={endDrag}
-      onPointerCancel={endDrag}
+      onPointerCancel={cancelDrag}
       onDoubleClick={() => {
         setSplitRatio(0.5)
         commitSplitRatio()

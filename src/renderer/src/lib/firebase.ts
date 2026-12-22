@@ -1,6 +1,12 @@
 import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app'
 import { browserLocalPersistence, getAuth, setPersistence, type Auth } from 'firebase/auth'
-import { getFirestore, type Firestore } from 'firebase/firestore'
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  type Firestore
+} from 'firebase/firestore'
 
 const env = import.meta.env
 
@@ -29,6 +35,7 @@ export interface FirebaseHandles {
 }
 
 let handles: FirebaseHandles | null = null
+let persistencePromise: Promise<void> | null = null
 
 /** Lazy singleton; returns null when env is incomplete. Never uses (default). */
 export function getFirebase(): FirebaseHandles | null {
@@ -36,9 +43,32 @@ export function getFirebase(): FirebaseHandles | null {
   if (handles) return handles
   const app = getApps().length > 0 ? getApp() : initializeApp(config)
   const auth = getAuth(app)
-  // Best-effort: persistence may be unavailable in hardened contexts.
-  void setPersistence(auth, browserLocalPersistence).catch(() => undefined)
-  const db = getFirestore(app, firebaseDatabaseId)
+  let db: Firestore
+  try {
+    db = initializeFirestore(
+      app,
+      {
+        localCache: persistentLocalCache({
+          tabManager: persistentMultipleTabManager()
+        })
+      },
+      firebaseDatabaseId
+    )
+  } catch {
+    // Already initialized or IndexedDB unavailable in hardened contexts.
+    db = getFirestore(app, firebaseDatabaseId)
+  }
   handles = { app, auth, db }
+  persistencePromise = setPersistence(auth, browserLocalPersistence).catch(() => undefined)
   return handles
+}
+
+/** Resolves once browserLocalPersistence has been applied (best-effort, cached). */
+export function ensureAuthPersistence(): Promise<void> {
+  const fb = getFirebase()
+  if (!fb) return Promise.resolve()
+  if (!persistencePromise) {
+    persistencePromise = setPersistence(fb.auth, browserLocalPersistence).catch(() => undefined)
+  }
+  return persistencePromise
 }

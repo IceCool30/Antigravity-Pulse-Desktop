@@ -1,4 +1,4 @@
-import { ArrowUpRight, Check, X } from 'lucide-react'
+import { Check, X } from 'lucide-react'
 import { useShell } from '../store/shell'
 import { OrbitMark } from './BrandIcons'
 import { Button } from './ui/Button'

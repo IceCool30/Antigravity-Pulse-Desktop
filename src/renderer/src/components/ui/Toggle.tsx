@@ -1,18 +1,22 @@
 export interface ToggleProps {
+  id?: string
   checked: boolean
   onChange: (checked: boolean) => void
-  /** Accessible name for the switch. */
+  /** Accessible name for the switch (used as aria-label unless labelledBy is set). */
   label: string
+  labelledBy?: string
   disabled?: boolean
 }
 
-export function Toggle({ checked, onChange, label, disabled = false }: ToggleProps) {
+export function Toggle({ id, checked, onChange, label, labelledBy, disabled = false }: ToggleProps) {
   return (
     <button
+      id={id}
       type="button"
       role="switch"
       aria-checked={checked}
-      aria-label={label}
+      aria-label={labelledBy ? undefined : label}
+      aria-labelledby={labelledBy}
       title={label}
       disabled={disabled}
       onClick={() => onChange(!checked)}

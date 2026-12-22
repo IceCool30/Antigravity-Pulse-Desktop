@@ -4,6 +4,7 @@ import { networkInterfaces } from 'node:os'
 import type { Duplex } from 'node:stream'
 import { toDataURL } from 'qrcode'
 import { WebSocket, WebSocketServer, type RawData } from 'ws'
+import { escapeHtml } from '@shared/html'
 import type { BridgeAddress, BridgeDevice, BridgeStatus, RuntimeSnapshot } from '@shared/ipc'
 import { buildPairingUris, stripUrlSecrets } from '@shared/validation'
 import { WORKSPACES, isWorkspaceId, type WorkspaceId } from '@shared/workspaces'
@@ -14,7 +15,9 @@ const DEFAULT_PORT = 3847
 const MAX_BODY_BYTES = 16 * 1024
 const MAX_DEVICES = 12
 const FAILED_AUTH_LIMIT = 20
+const MAX_FAILED_AUTH_ENTRIES = 512
 const AUTH_WINDOW_MS = 60_000
+const WS_AUTH_TIMEOUT_MS = 5_000
 const HEARTBEAT_MS = 15_000
 const STATUS_BROADCAST_MS = 3_000
 const STATUS_PUBLISH_MS = 250
@@ -56,28 +59,17 @@ export interface BridgeApiStatus {
 interface Client {
   socket: WebSocket
   isAlive: boolean
+  lastPingSentAt: number | null
   device: BridgeDevice
 }
 
+type BodyReadResult =
+  | { status: 'ok'; data: Record<string, unknown> }
+  | { status: 'too_large' }
+  | { status: 'invalid' }
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
-
-function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (character) => {
-    switch (character) {
-      case '&':
-        return '&amp;'
-      case '<':
-        return '&lt;'
-      case '>':
-        return '&gt;'
-      case '"':
-        return '&quot;'
-      default:
-        return '&#39;'
-    }
-  })
-}
 
 function isRfc1918(address: string): boolean {
   const parts = address.split('.').map((part) => Number.parseInt(part, 10))
@@ -142,7 +134,9 @@ export class PhoneBridge {
   private server: Server | null = null
   private wss: WebSocketServer | null = null
   private readonly clients = new Set<Client>()
+  private readonly pendingSockets = new Set<WebSocket>()
   private readonly failedAuth = new Map<string, { count: number; resetAt: number }>()
+  private lifecycleQueue: Promise<void> = Promise.resolve()
   private heartbeatTimer: NodeJS.Timeout | null = null
   private statusTimer: NodeJS.Timeout | null = null
   private publishTimer: NodeJS.Timeout | null = null
@@ -151,8 +145,10 @@ export class PhoneBridge {
   private destroyed = false
   private port = DEFAULT_PORT
   private addresses: BridgeAddress[] = []
-  private deepLink: string | null = null
-  private fallbackUrl: string | null = null
+  private rawDeepLink: string | null = null
+  private rawFallbackUrl: string | null = null
+  private maskedDeepLink: string | null = null
+  private maskedFallbackUrl: string | null = null
   private qrDataUrl: string | null = null
   private error: string | null = null
   private startedAt: number | null = null
@@ -174,6 +170,10 @@ export class PhoneBridge {
       })
   }
 
+  private tokenPreview(): string {
+    return this.token ? `••••••••${this.token.slice(-4)}` : ''
+  }
+
   status(): BridgeStatus {
     const settings = this.options.settings.get()
     return {
@@ -182,10 +182,10 @@ export class PhoneBridge {
       starting: this.starting,
       port: this.running || this.starting ? this.port : settings.bridgePort,
       addresses: this.addresses.map((address) => ({ ...address })),
-      deepLink: this.running ? this.deepLink : null,
-      fallbackUrl: this.running ? this.fallbackUrl : null,
+      deepLink: this.running ? this.maskedDeepLink : null,
+      fallbackUrl: this.running ? this.maskedFallbackUrl : null,
       qrDataUrl: this.running ? this.qrDataUrl : null,
-      tokenPreview: this.token ? `••••••••${this.token.slice(-4)}` : '',
+      tokenPreview: this.tokenPreview(),
       fingerprint: this.token ? this.fingerprint(this.token) : '',
       devices: [...this.clients].map((client) => ({ ...client.device })),
       error: this.error,
@@ -193,11 +193,123 @@ export class PhoneBridge {
     }
   }
 
-  async start(port?: number): Promise<BridgeStatus> {
+  getRawDeepLink(): string | null {
+    return this.running ? this.rawDeepLink : null
+  }
+
+  getRawFallbackUrl(): string | null {
+    return this.running ? this.rawFallbackUrl : null
+  }
+
+  start(port?: number): Promise<BridgeStatus> {
+    return this.enqueueLifecycle(() => this.startInternal(port))
+  }
+
+  stop(): Promise<BridgeStatus> {
+    return this.enqueueLifecycle(() => this.stopInternal())
+  }
+
+  restart(port?: number): Promise<BridgeStatus> {
+    return this.enqueueLifecycle(() => this.restartInternal(port))
+  }
+
+  async regenerateToken(): Promise<BridgeStatus> {
+    if (this.destroyed) return this.status()
+    this.token = await this.options.settings.regenerateBridgeToken()
+    this.disconnectAllClients(4001, 'Token regenerated')
+    await this.refreshPairing()
+    this.lastStatusJson = ''
+    this.flushStatus()
+    return this.status()
+  }
+
+  async shareActive(): Promise<void> {
+    const info = this.options.getShareInfo()
+    const cleaned = info.url ? stripUrlSecrets(info.url) : ''
+    const text = cleaned ? `${info.title}\n${cleaned}` : info.title
+    this.options.onShare({ title: info.title, text })
+    this.broadcast({ type: 'shared', title: info.title, text, at: Date.now() })
+  }
+
+  broadcast(payload: unknown): void {
+    const text = this.serialize(payload)
+    if (!text) return
+    for (const client of this.clients) {
+      if (client.socket.readyState !== WebSocket.OPEN) continue
+      try {
+        client.socket.send(text)
+      } catch {
+        /* drop the message for a dead socket */
+      }
+    }
+  }
+
+  destroy(): Promise<void> {
+    if (this.destroyed) return this.lifecycleQueue
+    this.destroyed = true
+    return this.enqueueLifecycle(async () => {
+      await this.stopInternal()
+    })
+  }
+
+  /* ── internals ─────────────────────────────────────────────────────────── */
+
+  private enqueueLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.lifecycleQueue.then(operation, operation)
+    this.lifecycleQueue = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
+  private disconnectAllClients(code?: number, reason?: string): void {
+    for (const pending of [...this.pendingSockets]) {
+      try {
+        if (code !== undefined) pending.close(code, reason)
+        else pending.terminate()
+      } catch {
+        /* already gone */
+      }
+      if (code !== undefined) {
+        const timer = setTimeout(() => {
+          try {
+            if (pending.readyState !== WebSocket.CLOSED) pending.terminate()
+          } catch {
+            /* already gone */
+          }
+        }, 150)
+        timer.unref?.()
+      }
+    }
+    this.pendingSockets.clear()
+
+    for (const client of [...this.clients]) {
+      try {
+        if (code !== undefined) client.socket.close(code, reason)
+        else client.socket.terminate()
+      } catch {
+        /* already gone */
+      }
+      if (code !== undefined) {
+        const timer = setTimeout(() => {
+          try {
+            if (client.socket.readyState !== WebSocket.CLOSED) client.socket.terminate()
+          } catch {
+            /* already gone */
+          }
+        }, 150)
+        timer.unref?.()
+      }
+    }
+    this.clients.clear()
+  }
+
+  private async startInternal(port?: number): Promise<BridgeStatus> {
     if (this.destroyed) return this.status()
     const requested = this.normalizePort(port)
     if (this.running && this.port === requested) return this.status()
-    if (this.running) return this.restart(requested)
+    if (this.running) return this.restartInternal(requested)
 
     this.starting = true
     this.error = null
@@ -210,7 +322,6 @@ export class PhoneBridge {
       this.failedAuth.clear()
 
       const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_BODY_BYTES })
-      wss.on('connection', (socket, request) => this.onConnection(socket, request))
       this.wss = wss
 
       const server = createServer((request, response) => {
@@ -260,16 +371,9 @@ export class PhoneBridge {
     }
   }
 
-  async stop(): Promise<BridgeStatus> {
+  private async stopInternal(): Promise<BridgeStatus> {
     this.stopTimers()
-    for (const client of [...this.clients]) {
-      try {
-        client.socket.terminate()
-      } catch {
-        /* already gone */
-      }
-    }
-    this.clients.clear()
+    this.disconnectAllClients()
     try {
       this.wss?.close()
     } catch {
@@ -283,8 +387,10 @@ export class PhoneBridge {
     this.running = false
     this.starting = false
     this.startedAt = null
-    this.deepLink = null
-    this.fallbackUrl = null
+    this.rawDeepLink = null
+    this.rawFallbackUrl = null
+    this.maskedDeepLink = null
+    this.maskedFallbackUrl = null
     this.qrDataUrl = null
     this.error = null
     this.lastStatusJson = ''
@@ -292,50 +398,13 @@ export class PhoneBridge {
     return this.status()
   }
 
-  async restart(port?: number): Promise<BridgeStatus> {
-    await this.stop()
+  private async restartInternal(port?: number): Promise<BridgeStatus> {
+    await this.stopInternal()
+    if (this.destroyed) return this.status()
     this.port = this.normalizePort(port)
     this.addresses = discoverAddresses()
-    return this.start(this.port)
+    return this.startInternal(this.port)
   }
-
-  async regenerateToken(): Promise<BridgeStatus> {
-    if (this.destroyed) return this.status()
-    this.token = await this.options.settings.regenerateBridgeToken()
-    await this.refreshPairing()
-    this.lastStatusJson = ''
-    this.flushStatus()
-    return this.status()
-  }
-
-  async shareActive(): Promise<void> {
-    const info = this.options.getShareInfo()
-    const cleaned = info.url ? stripUrlSecrets(info.url) : ''
-    const text = cleaned ? `${info.title}\n${cleaned}` : info.title
-    this.options.onShare({ title: info.title, text })
-    this.broadcast({ type: 'shared', title: info.title, text, at: Date.now() })
-  }
-
-  broadcast(payload: unknown): void {
-    const text = this.serialize(payload)
-    if (!text) return
-    for (const client of this.clients) {
-      if (client.socket.readyState !== WebSocket.OPEN) continue
-      try {
-        client.socket.send(text)
-      } catch {
-        /* drop the message for a dead socket */
-      }
-    }
-  }
-
-  destroy(): void {
-    if (this.destroyed) return
-    this.destroyed = true
-    void this.stop()
-  }
-
-  /* ── internals ─────────────────────────────────────────────────────────── */
 
   private normalizePort(port?: number): number {
     const fallback = this.options.settings.get().bridgePort
@@ -352,8 +421,10 @@ export class PhoneBridge {
   private async refreshPairing(): Promise<void> {
     const first = this.addresses[0]?.address
     if (!first || !this.token) {
-      this.deepLink = null
-      this.fallbackUrl = null
+      this.rawDeepLink = null
+      this.rawFallbackUrl = null
+      this.maskedDeepLink = null
+      this.maskedFallbackUrl = null
       this.qrDataUrl = null
       return
     }
@@ -364,13 +435,18 @@ export class PhoneBridge {
       hostName: this.options.hostName
     })
     if (!uris.ok) {
-      this.deepLink = null
-      this.fallbackUrl = null
+      this.rawDeepLink = null
+      this.rawFallbackUrl = null
+      this.maskedDeepLink = null
+      this.maskedFallbackUrl = null
       this.qrDataUrl = null
       return
     }
-    this.deepLink = uris.value.deepLink
-    this.fallbackUrl = uris.value.fallbackUrl
+    const preview = this.tokenPreview()
+    this.rawDeepLink = uris.value.deepLink
+    this.rawFallbackUrl = uris.value.fallbackUrl
+    this.maskedDeepLink = uris.value.deepLink.replace(`token=${this.token}`, `token=${preview}`)
+    this.maskedFallbackUrl = uris.value.fallbackUrl.replace(`token=${this.token}`, `token=${preview}`)
     try {
       this.qrDataUrl = await toDataURL(uris.value.deepLink, {
         errorCorrectionLevel: 'M',
@@ -442,19 +518,33 @@ export class PhoneBridge {
     response.setHeader(
       'Content-Security-Policy',
       "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; " +
-        "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'"
+        "img-src 'self' data:; connect-src 'self' ws:; object-src 'none'; base-uri 'none'"
     )
   }
 
-  private json(response: ServerResponse, status: number, body: unknown): void {
+  private json(response: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
     const payload = JSON.stringify(body)
-    response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+    response.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...extraHeaders
+    })
     response.end(payload)
   }
 
   private clientIp(request: IncomingMessage): string {
     // Never trust client-supplied forwarding headers for the rate limiter.
     return request.socket.remoteAddress ?? 'unknown'
+  }
+
+  private pruneFailedAuth(now: number): void {
+    for (const [key, entry] of this.failedAuth) {
+      if (now >= entry.resetAt) this.failedAuth.delete(key)
+    }
+    while (this.failedAuth.size >= MAX_FAILED_AUTH_ENTRIES) {
+      const oldestKey = this.failedAuth.keys().next().value
+      if (oldestKey === undefined) break
+      this.failedAuth.delete(oldestKey)
+    }
   }
 
   private checkRateLimit(ip: string): boolean {
@@ -470,28 +560,59 @@ export class PhoneBridge {
   private recordFailure(ip: string): void {
     const now = Date.now()
     const entry = this.failedAuth.get(ip)
-    if (!entry || now >= entry.resetAt) this.failedAuth.set(ip, { count: 1, resetAt: now + AUTH_WINDOW_MS })
-    else entry.count += 1
+    if (!entry || now >= entry.resetAt) {
+      this.pruneFailedAuth(now)
+      this.failedAuth.set(ip, { count: 1, resetAt: now + AUTH_WINDOW_MS })
+    } else {
+      entry.count += 1
+    }
   }
 
-  private tokenFromRequest(request: IncomingMessage, url: URL): string | null {
+  private bearerTokenFromRequest(request: IncomingMessage): string | null {
     const header = request.headers.authorization
     if (typeof header === 'string' && header.toLowerCase().startsWith('bearer ')) {
       return header.slice(7).trim() || null
     }
-    return url.searchParams.get('token')
+    return null
   }
 
   private authorize(token: string | null): boolean {
-    if (!token || !this.token || token.length !== this.token.length) return false
+    if (!token || !this.token) return false
+    const a = Buffer.from(token, 'utf8')
+    const b = Buffer.from(this.token, 'utf8')
+    if (a.length !== b.length) return false
     try {
-      return timingSafeEqual(Buffer.from(token), Buffer.from(this.token))
+      return timingSafeEqual(a, b)
     } catch {
       return false
     }
   }
 
-  private async readBody(request: IncomingMessage): Promise<Record<string, unknown> | null> {
+  private isAllowedWsOrigin(request: IncomingMessage): boolean {
+    const rawOrigin = request.headers.origin
+    if (!rawOrigin) return true
+    try {
+      const parsed = new URL(rawOrigin)
+      if (parsed.protocol !== 'http:') return false
+      const originPort = parsed.port ? Number.parseInt(parsed.port, 10) : 80
+      if (originPort !== this.port) return false
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+      if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true
+      return this.addresses.some((entry) => entry.address.toLowerCase() === host)
+    } catch {
+      return false
+    }
+  }
+
+  private async readBody(request: IncomingMessage): Promise<BodyReadResult> {
+    const contentLengthHeader = request.headers['content-length']
+    if (typeof contentLengthHeader === 'string') {
+      const declared = Number.parseInt(contentLengthHeader, 10)
+      if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+        return { status: 'too_large' }
+      }
+    }
+
     const chunks: Buffer[] = []
     let size = 0
     for await (const raw of request as AsyncIterable<unknown>) {
@@ -501,15 +622,26 @@ export class PhoneBridge {
           ? Buffer.from(raw)
           : Buffer.from(raw as Uint8Array)
       size += buffer.length
-      if (size > MAX_BODY_BYTES) return null
+      if (size > MAX_BODY_BYTES) return { status: 'too_large' }
       chunks.push(buffer)
     }
     try {
       const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      return isRecord(parsed) ? parsed : null
+      return isRecord(parsed) ? { status: 'ok', data: parsed } : { status: 'invalid' }
     } catch {
-      return null
+      return { status: 'invalid' }
     }
+  }
+
+  private rejectOversize(request: IncomingMessage, response: ServerResponse): void {
+    this.json(response, 413, { error: 'payload_too_large' }, { Connection: 'close' })
+    response.once('finish', () => {
+      try {
+        request.destroy()
+      } catch {
+        /* already closed */
+      }
+    })
   }
 
   private handleRequest(request: IncomingMessage, response: ServerResponse): void {
@@ -556,7 +688,8 @@ export class PhoneBridge {
       this.json(response, 429, { error: 'rate_limited' })
       return
     }
-    if (!this.authorize(this.tokenFromRequest(request, url))) {
+    // HTTP API routes strictly require Authorization: Bearer (never ?token= query strings).
+    if (!this.authorize(this.bearerTokenFromRequest(request))) {
       this.recordFailure(ip)
       response.setHeader('WWW-Authenticate', 'Bearer')
       this.json(response, 401, { error: 'unauthorized' })
@@ -594,9 +727,13 @@ export class PhoneBridge {
         this.json(response, 405, { error: 'method_not_allowed' })
         return
       }
-      const body = await this.readBody(request)
-      const id = body?.['id']
-      if (!body || !isWorkspaceId(id)) {
+      const result = await this.readBody(request)
+      if (result.status === 'too_large') {
+        this.rejectOversize(request, response)
+        return
+      }
+      const id = result.status === 'ok' ? result.data['id'] : undefined
+      if (result.status !== 'ok' || !isWorkspaceId(id)) {
         this.json(response, 400, { error: 'invalid_workspace' })
         return
       }
@@ -610,21 +747,22 @@ export class PhoneBridge {
         this.json(response, 405, { error: 'method_not_allowed' })
         return
       }
-      const body = await this.readBody(request)
-      const rawText = body?.['text']
-      if (!body || typeof rawText !== 'string' || !rawText.trim()) {
+      const result = await this.readBody(request)
+      if (result.status === 'too_large') {
+        this.rejectOversize(request, response)
+        return
+      }
+      const rawText = result.status === 'ok' ? result.data['text'] : undefined
+      if (result.status !== 'ok' || typeof rawText !== 'string' || !rawText.trim()) {
         this.json(response, 400, { error: 'invalid_share' })
         return
       }
-      const title = typeof body['title'] === 'string' ? body['title'].slice(0, 200) : undefined
+      const title =
+        typeof result.data['title'] === 'string' ? result.data['title'].slice(0, 200) : undefined
       const text = rawText.slice(0, 4000)
       this.options.onShare({ title, text })
       this.broadcast({ type: 'shared', title: title ?? null, text, at: Date.now() })
       this.json(response, 200, { ok: true })
-      return
-    }
-    if (path.startsWith('/api/')) {
-      this.json(response, 404, { error: 'not_found' })
       return
     }
     this.json(response, 404, { error: 'not_found' })
@@ -642,28 +780,101 @@ export class PhoneBridge {
       socket.destroy()
       return
     }
+    if (!this.isAllowedWsOrigin(request)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n')
+      socket.destroy()
+      return
+    }
     const ip = this.clientIp(request)
     if (!this.checkRateLimit(ip)) {
+      socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n')
       socket.destroy()
       return
     }
-    if (!this.authorize(url.searchParams.get('token') ?? this.tokenFromRequest(request, url))) {
-      this.recordFailure(ip)
-      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
-      socket.destroy()
-      return
+
+    const headerToken = this.bearerTokenFromRequest(request)
+    const queryToken = url.searchParams.get('token')
+    const suppliedToken = headerToken ?? queryToken
+    let preAuthenticated = false
+
+    if (suppliedToken !== null) {
+      if (!this.authorize(suppliedToken)) {
+        this.recordFailure(ip)
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      this.failedAuth.delete(ip)
+      preAuthenticated = true
     }
+
     const wss = this.wss
     if (!wss) {
       socket.destroy()
       return
     }
     wss.handleUpgrade(request, socket, head, (upgraded) => {
-      wss.emit('connection', upgraded, request)
+      if (preAuthenticated) {
+        this.registerAuthenticatedClient(upgraded, request)
+      } else {
+        this.awaitWsAuthMessage(upgraded, request)
+      }
     })
   }
 
-  private onConnection(socket: WebSocket, request: IncomingMessage): void {
+  private awaitWsAuthMessage(socket: WebSocket, request: IncomingMessage): void {
+    const ip = this.clientIp(request)
+    this.pendingSockets.add(socket)
+
+    const authTimer = setTimeout(() => {
+      this.pendingSockets.delete(socket)
+      this.recordFailure(ip)
+      try {
+        socket.close(4001, 'Authentication timeout')
+      } catch {
+        /* already closed */
+      }
+    }, WS_AUTH_TIMEOUT_MS)
+    authTimer.unref?.()
+
+    const cleanup = (): void => {
+      clearTimeout(authTimer)
+      this.pendingSockets.delete(socket)
+    }
+
+    socket.once('close', cleanup)
+    socket.once('error', cleanup)
+    socket.once('message', (raw) => {
+      cleanup()
+      let message: unknown
+      try {
+        message = JSON.parse(rawToString(raw).slice(0, MAX_BODY_BYTES))
+      } catch {
+        this.recordFailure(ip)
+        socket.close(4001, 'Unauthorized')
+        return
+      }
+      if (!isRecord(message) || message['type'] !== 'auth' || typeof message['token'] !== 'string') {
+        this.recordFailure(ip)
+        socket.close(4001, 'Unauthorized')
+        return
+      }
+      if (!this.checkRateLimit(ip) || !this.authorize(message['token'])) {
+        this.recordFailure(ip)
+        socket.close(4001, 'Unauthorized')
+        return
+      }
+      this.failedAuth.delete(ip)
+      const submittedName = typeof message['name'] === 'string' ? message['name'] : undefined
+      this.registerAuthenticatedClient(socket, request, submittedName)
+    })
+  }
+
+  private registerAuthenticatedClient(
+    socket: WebSocket,
+    request: IncomingMessage,
+    explicitName?: string
+  ): void {
     if (this.clients.size >= MAX_DEVICES) {
       socket.close(1013, 'Device limit reached')
       return
@@ -674,7 +885,7 @@ export class PhoneBridge {
     } catch {
       url = new URL('http://localhost')
     }
-    const cleanName = (url.searchParams.get('name') ?? '')
+    const cleanName = (explicitName ?? url.searchParams.get('name') ?? '')
       .replace(/[\u0000-\u001f\u007f<>"]/g, '')
       .trim()
       .slice(0, 40)
@@ -682,6 +893,7 @@ export class PhoneBridge {
     const client: Client = {
       socket,
       isAlive: true,
+      lastPingSentAt: null,
       device: {
         id: `dev_${randomBytes(8).toString('hex')}`,
         label: cleanName || 'Phone',
@@ -694,8 +906,13 @@ export class PhoneBridge {
     this.clients.add(client)
 
     socket.on('pong', () => {
+      const receivedAt = Date.now()
       client.isAlive = true
-      client.device.lastSeenAt = Date.now()
+      client.device.lastSeenAt = receivedAt
+      if (client.lastPingSentAt !== null) {
+        client.device.pingMs = Math.max(0, receivedAt - client.lastPingSentAt)
+        client.lastPingSentAt = null
+      }
     })
     socket.on('message', (raw) => this.onMessage(client, raw))
     socket.on('close', () => {
@@ -718,11 +935,23 @@ export class PhoneBridge {
       })),
       status: this.apiStatus()
     })
+    this.sendPing(client)
     this.lastStatusJson = ''
     this.flushStatus()
   }
 
+  private sendPing(client: Client): void {
+    if (client.socket.readyState !== WebSocket.OPEN) return
+    client.lastPingSentAt = Date.now()
+    try {
+      client.socket.ping()
+    } catch {
+      client.lastPingSentAt = null
+    }
+  }
+
   private onMessage(client: Client, raw: RawData): void {
+    if (!this.clients.has(client)) return
     client.device.lastSeenAt = Date.now()
     let message: unknown
     try {
@@ -734,7 +963,7 @@ export class PhoneBridge {
     if (message['type'] === 'ping') {
       const sent = message['t']
       const timestamp = typeof sent === 'number' && Number.isFinite(sent) ? sent : null
-      if (timestamp !== null) client.device.pingMs = Math.max(0, Math.round(Date.now() - timestamp))
+      if (client.lastPingSentAt === null) this.sendPing(client)
       this.broadcastTo(client.socket, { type: 'pong', t: timestamp })
       return
     }
@@ -789,11 +1018,7 @@ export class PhoneBridge {
           continue
         }
         client.isAlive = false
-        try {
-          client.socket.ping()
-        } catch {
-          /* socket will be reaped on the next heartbeat */
-        }
+        this.sendPing(client)
       }
     }, HEARTBEAT_MS)
     this.heartbeatTimer.unref?.()
@@ -893,6 +1118,7 @@ export class PhoneBridge {
   } else {
     try { token = sessionStorage.getItem('pulse.token'); } catch (e) {}
   }
+  var latestWorkspaces = [];
   function esc(v) {
     return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
       return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c];
@@ -909,17 +1135,18 @@ export class PhoneBridge {
   function instructions(message) {
     panel.innerHTML = '<div class="notice"><strong>Pair with the desktop app</strong><p>' +
       esc(message || 'Open Phone Companion in Antigravity Pulse, start the bridge, then scan the QR code with the Android app.') +
-      '</p><p class="mono">The pairing link carries a one-time token in its fragment. It is kept only in this browser tab.</p></div>';
+      '</p><p class="mono">The pairing link carries your session token in its fragment. It is kept only in this browser tab.</p></div>';
   }
   function render(status, workspaces) {
+    latestWorkspaces = workspaces || latestWorkspaces;
     var active = status.active || {};
     var html = '<div class="grid">';
     html += '<div class="tile"><span>Active workspace</span><strong>' + esc(active.title || 'Home') + '</strong></div>';
     html += '<div class="tile"><span>Devices</span><strong>' + esc((status.devices || []).length) + '</strong></div>';
     html += '<div class="tile"><span>Bridge</span><strong>' + (token ? 'Connected' : 'Off') + '</strong></div>';
     html += '</div><div class="label">Workspaces</div><div class="ws-grid">';
-    for (var i = 0; i < workspaces.length; i++) {
-      var w = workspaces[i];
+    for (var i = 0; i < latestWorkspaces.length; i++) {
+      var w = latestWorkspaces[i];
       html += '<button class="ws" data-id="' + esc(w.id) + '">' + esc(w.shortName || w.name) + '</button>';
     }
     html += '</div>';
@@ -941,9 +1168,25 @@ export class PhoneBridge {
       });
     }
   }
+  function connectLive() {
+    try {
+      var ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+      ws.addEventListener('open', function () {
+        ws.send(JSON.stringify({ type: 'auth', token: token, name: 'Browser' }));
+      });
+      ws.addEventListener('message', function (ev) {
+        try {
+          var msg = JSON.parse(ev.data);
+          if ((msg.type === 'hello' || msg.type === 'status') && msg.status && latestWorkspaces.length) {
+            render(msg.status, latestWorkspaces);
+          }
+        } catch (e) {}
+      });
+    } catch (e) {}
+  }
   if (!token) { instructions(); return; }
   Promise.all([api('/api/status'), api('/api/workspaces')])
-    .then(function (pair) { render(pair[0], pair[1]); })
+    .then(function (pair) { render(pair[0], pair[1]); connectLive(); })
     .catch(function () { instructions('The token was rejected. Regenerate it in the desktop app and scan the QR code again.'); });
 })();
 </script>

@@ -1,19 +1,28 @@
+import { memo } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { AlertTriangle, Copy, ExternalLink, RotateCw } from 'lucide-react'
 import type { Rect } from '@shared/layout'
 import { getWorkspace, type WorkspaceId } from '@shared/workspaces'
 import { errorMessage, invoke } from '../lib/api'
 import { displayUrl } from '../lib/format'
 import { rectStyle } from '../lib/rect'
-import { useShell, workspaceState } from '../store/shell'
+import { useShell } from '../store/shell'
 import { Button } from './ui/Button'
 
-export function CrashCard({ id, rect }: { id: WorkspaceId; rect: Rect }) {
-  const runtime = useShell((state) => state.runtime)
+export const CrashCard = memo(function CrashCard({ id, rect }: { id: WorkspaceId; rect: Rect }) {
+  const { stateUrl, stateError } = useShell(
+    useShallow((state) => {
+      const ws = state.runtime?.states[id]
+      return {
+        stateUrl: ws?.url ?? null,
+        stateError: ws?.error ?? null
+      }
+    })
+  )
   const pushToast = useShell((state) => state.pushToast)
   const workspace = getWorkspace(id)
-  const state = workspaceState(runtime, id)
-  const url = displayUrl(state?.url ?? workspace.url)
-  const reason = state?.error ?? 'The workspace process stopped unexpectedly.'
+  const url = displayUrl(stateUrl ?? workspace.url)
+  const reason = stateError ?? 'The workspace process stopped unexpectedly.'
 
   const run = (action: () => Promise<unknown>, failure: string): void => {
     void action().catch((error: unknown) =>
@@ -78,4 +87,4 @@ export function CrashCard({ id, rect }: { id: WorkspaceId; rect: Rect }) {
       </div>
     </div>
   )
-}
+})

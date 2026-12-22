@@ -1,3 +1,4 @@
+import { useShallow } from 'zustand/react/shallow'
 import {
   AppWindow,
   Compass,
@@ -29,19 +30,20 @@ const NAV: readonly { id: SettingsSection; label: string; icon: typeof Palette }
 ]
 
 export function SettingsPanel() {
-  const settings = useShell((state) => state.settings)
-  const systemPrefersDark = useShell((state) => state.systemPrefersDark)
+  const themeInput = useShell(
+    useShallow((state) => ({
+      presetName: state.settings.presetName,
+      themeMode: state.settings.themeMode,
+      contrastMode: state.settings.contrastMode,
+      accentOverride: state.settings.accentOverride,
+      systemPrefersDark: state.systemPrefersDark
+    }))
+  )
   const section = useShell((state) => state.settingsSection)
   const openSettings = useShell((state) => state.openSettings)
   const closeSettings = useShell((state) => state.closeSettings)
 
-  const resolved = resolveTheme({
-    presetName: settings.presetName,
-    themeMode: settings.themeMode,
-    contrastMode: settings.contrastMode,
-    systemPrefersDark,
-    accentOverride: settings.accentOverride
-  })
+  const resolved = resolveTheme(themeInput)
 
   return (
     <Modal

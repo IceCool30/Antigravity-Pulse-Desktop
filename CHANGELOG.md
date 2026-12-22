@@ -2,6 +2,19 @@
 
 All notable changes to Antigravity Pulse Desktop are documented here.
 
+## [1.0.6] - 2026-12-22
+
+### Security
+- **Explicit Permission Prompting (`sessions.ts`)**: Removed `media`, `audioCapture`, `videoCapture`, and `clipboard-read` from the unconditional permission allowlist; sensitive permissions now require HTTPS/localhost, top-level origin checks, and explicit per-origin user confirmation.
+- **Shell CSP, IPC Sender Verification & Masked Bridge Tokens**: Added a strict Content-Security-Policy to the desktop shell, validated `event.sender` on every IPC handler + runtime channel allowlist in preload, kept raw Phone Bridge tokens out of renderer state (`bridge:copyDeepLink` / `bridge:copyFallbackUrl`), disconnected active WebSockets on token rotation, validated WebSocket `Origin`, rejected `?token=` on HTTP API routes, and hardened `accounts.google.*` / SSRF / Basic-Auth URL validation.
+- **OAuth & Vault Hardening**: Fixed Google OAuth response flushing (eliminating `ERR_CONNECTION_RESET`), added OIDC `nonce`/`aud`/`iss` verification and HTML escaping, omitted unused `accessToken` from IPC, and serialized `SettingsStore` writes with `0o600` vault file permissions and corrupt-file backups.
+
+### Fixed & Optimized
+- **Core Reliability Fixes**: Fixed single-line `app:toast` errors, Pulse Browser crashed-tab recovery and multi-tab restoration, bare-domain navigation in `browser:navigate`, `quitAndInstall` blocked by `closeToTray`, `FindBar` hidden behind native browser views, Zen Dock activation from Command Palette & Windows maximized clipping, persistent Cloud Auth state across workspace switches, `SplitDivider` pointercancel snap, and modal `autoFocus` / nested `Tab` trapping.
+- **Performance**: Eliminated full-tree 4-second re-renders and CSS variable rewrite storms with granular Zustand selectors and `<ThemeSync />`, precomputed single-pass `onBeforeSendHeaders`, throttled resize layout IPC, paused background metrics polling when minimized/hidden, deduplicated shared renderer PIDs, and lazy-loaded optional variable fonts.
+
+[1.0.6]: https://github.com/IceCool30/Antigravity-Pulse-Desktop/releases/tag/v1.0.6
+
 ## [1.0.5] - 2026-11-28
 
 ### Changed

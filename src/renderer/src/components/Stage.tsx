@@ -1,9 +1,18 @@
-import { BROWSER_CHROME_HEIGHT, SPLIT_GAP, computeWorkspaceLayout, type Rect } from '@shared/layout'
+import { memo } from 'react'
+import { useShallow } from 'zustand/react/shallow'
+import {
+  BROWSER_CHROME_HEIGHT,
+  RAIL_COLLAPSED_WIDTH,
+  RAIL_EXPANDED_WIDTH,
+  SPLIT_GAP,
+  computeWorkspaceLayout,
+  type Rect
+} from '@shared/layout'
 import { getWorkspace, workspaceUrl, type WorkspaceId } from '@shared/workspaces'
 import { displayUrl } from '../lib/format'
 import { rectStyle } from '../lib/rect'
 import { useWindowSize } from '../lib/useWindowSize'
-import { selectOverlayOpen, useShell, workspaceState } from '../store/shell'
+import { selectOverlayOpen, useShell } from '../store/shell'
 import { WorkspaceGlyph } from './BrandIcons'
 import { CrashCard } from './CrashCard'
 import { SplitDivider } from './SplitDivider'
@@ -16,13 +25,23 @@ import { Home } from './Home'
  * What the user sees when the native view is hidden (overlay, crash, error)
  * or still warming up. Native WebContentsViews cover this layer when healthy.
  */
-function StageFallback({ id, rect }: { id: WorkspaceId; rect: Rect }) {
-  const runtime = useShell((state) => state.runtime)
-  const settings = useShell((state) => state.settings)
+const StageFallback = memo(function StageFallback({ id, rect }: { id: WorkspaceId; rect: Rect }) {
+  const { stateUrl, mounted, loading, crashed, error, workspaceUrls } = useShell(
+    useShallow((state) => {
+      const ws = state.runtime?.states[id]
+      return {
+        stateUrl: ws?.url ?? null,
+        mounted: ws?.mounted === true,
+        loading: ws?.loading === true,
+        crashed: ws?.crashed === true,
+        error: ws?.error ?? null,
+        workspaceUrls: state.settings.workspaceUrls
+      }
+    })
+  )
   const workspace = getWorkspace(id)
-  const state = workspaceState(runtime, id)
-  const url = displayUrl(state?.url ?? workspaceUrl(id, settings.workspaceUrls))
-  const warm = state?.mounted === true && state?.loading !== true && state?.crashed !== true && !state?.error
+  const url = displayUrl(stateUrl ?? workspaceUrl(id, workspaceUrls))
+  const warm = mounted && !loading && !crashed && !error
 
   return (
     <div
@@ -42,7 +61,7 @@ function StageFallback({ id, rect }: { id: WorkspaceId; rect: Rect }) {
         </span>
         <p className="font-display text-md font-semibold leading-[1.15]">{workspace.name}</p>
         <p className="max-w-full truncate font-mono text-2xs text-muted">{url}</p>
-        {state?.loading === true ? (
+        {loading ? (
           <span className="inline-flex items-center gap-2 text-2xs text-muted">
             <Spinner size={12} label={`${workspace.name} is loading`} />
             Warming up
@@ -55,7 +74,7 @@ function StageFallback({ id, rect }: { id: WorkspaceId; rect: Rect }) {
       </div>
     </div>
   )
-}
+})
 
 /** Gradient veil so a hidden native view never leaves a black hole. */
 function StageVeil({ rect, activeId }: { rect: Rect; activeId: WorkspaceId }) {
@@ -84,33 +103,40 @@ function StageVeil({ rect, activeId }: { rect: Rect; activeId: WorkspaceId }) {
  * Chrome-only stage. Native WebContentsViews are positioned by main at the
  * exact rects computed here; the renderer never embeds web content.
  */
-export function Stage() {
-  const runtime = useShell((state) => state.runtime)
+export const Stage = memo(function Stage() {
+  const { activeId, secondaryId, split, primaryFailed, secondaryFailed } = useShell(
+    useShallow((state) => {
+      const rt = state.runtime
+      const primary = rt?.activeId ? rt.states[rt.activeId] : undefined
+      const secondary = rt?.secondaryId ? rt.states[rt.secondaryId] : undefined
+      return {
+        activeId: rt?.activeId ?? null,
+        secondaryId: rt?.secondaryId ?? null,
+        split: rt?.split === true,
+        primaryFailed: primary?.crashed === true || Boolean(primary?.error),
+        secondaryFailed: secondary?.crashed === true || Boolean(secondary?.error)
+      }
+    })
+  )
   const zen = useShell((state) => state.zen)
   const railExpanded = useShell((state) => state.railExpanded)
   const splitRatio = useShell((state) => state.splitRatio)
   const overlayOpen = useShell(selectOverlayOpen)
   const { width, height } = useWindowSize()
 
-  const activeId = runtime?.activeId ?? null
-  const secondaryId = runtime?.secondaryId ?? null
-  const railWidth = railExpanded ? 220 : 56
+  const railWidth = railExpanded ? RAIL_EXPANDED_WIDTH : RAIL_COLLAPSED_WIDTH
   const chromeHeight = activeId === 'browser' ? BROWSER_CHROME_HEIGHT : 0
   const layout = computeWorkspaceLayout({
     windowWidth: width,
     windowHeight: height,
     railWidth,
     browserChromeHeight: chromeHeight,
-    split: runtime?.split === true,
+    split,
     ratio: splitRatio,
     zen
   })
 
   const isWebActive = activeId !== null && activeId !== 'cloud'
-  const primaryState = activeId ? workspaceState(runtime, activeId) : null
-  const secondaryState = secondaryId ? workspaceState(runtime, secondaryId) : null
-  const primaryFailed = primaryState?.crashed === true || Boolean(primaryState?.error)
-  const secondaryFailed = secondaryState?.crashed === true || Boolean(secondaryState?.error)
 
   const veilRect: Rect | null =
     isWebActive && layout.primary.width > 0
@@ -159,4 +185,4 @@ export function Stage() {
       ) : null}
     </div>
   )
-}
+})

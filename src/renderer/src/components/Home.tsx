@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { ArrowUpRight, Link2, ShieldCheck } from 'lucide-react'
 import { DEVELOPER, WORKSPACES, isWorkspaceId, type WorkspaceDefinition } from '@shared/workspaces'
 import { normalizePairingUrl } from '@shared/validation'
 import { errorMessage, invoke } from '../lib/api'
 import { displayUrl, formatBytes, formatDate, greetingForHour, hostFromUrl } from '../lib/format'
-import { useShell, workspaceState } from '../store/shell'
+import { useShell } from '../store/shell'
 import { GitHubMark, WorkspaceGlyph } from './BrandIcons'
 import { WelcomeCard } from './WelcomeCard'
 import { Badge } from './ui/Badge'
@@ -12,15 +13,61 @@ import { Button } from './ui/Button'
 import { Field, TextInput } from './ui/Field'
 import { KbdCombo } from './ui/Kbd'
 
-function LaunchCard({ workspace }: { workspace: WorkspaceDefinition }) {
-  const runtime = useShell((state) => state.runtime)
-  const bridge = useShell((state) => state.bridge)
+const HomeMemoryBadge = memo(function HomeMemoryBadge() {
+  const appMemoryBytes = useShell((state) => state.runtime?.appMemoryBytes ?? 0)
+  return (
+    <span className="font-mono text-2xs text-muted" title="App memory">
+      {formatBytes(appMemoryBytes)}
+    </span>
+  )
+})
+
+const HomeSystemStatus = memo(function HomeSystemStatus() {
+  const { crashedCount, mountedCount } = useShell(
+    useShallow((state) => {
+      const entries = Object.values(state.runtime?.states ?? {})
+      let crashed = 0
+      let mounted = 0
+      for (const entry of entries) {
+        if (entry.crashed || Boolean(entry.error)) crashed += 1
+        if (entry.mounted) mounted += 1
+      }
+      return { crashedCount: crashed, mountedCount: mounted }
+    })
+  )
+
+  if (crashedCount > 0) {
+    return (
+      <Badge variant="error" dot>
+        {crashedCount} workspace{crashedCount === 1 ? '' : 's'} stopped
+      </Badge>
+    )
+  }
+  if (mountedCount > 0) {
+    return (
+      <Badge variant="online" dot>
+        {mountedCount} workspace{mountedCount === 1 ? '' : 's'} warm
+      </Badge>
+    )
+  }
+  return <Badge>All workspaces cold</Badge>
+})
+
+const LaunchCard = memo(function LaunchCard({ workspace }: { workspace: WorkspaceDefinition }) {
   const pushToast = useShell((state) => state.pushToast)
-  const state = workspaceState(runtime, workspace.id)
-  const active = runtime?.activeId === workspace.id
-  const mounted = state?.mounted === true
-  const loading = state?.loading === true
-  const failed = state?.crashed === true || Boolean(state?.error)
+  const { active, mounted, loading, failed, memoryBytes, bridgeRunning } = useShell(
+    useShallow((state) => {
+      const ws = state.runtime?.states[workspace.id]
+      return {
+        active: state.runtime?.activeId === workspace.id,
+        mounted: ws?.mounted === true,
+        loading: ws?.loading === true,
+        failed: ws?.crashed === true || Boolean(ws?.error),
+        memoryBytes: ws?.memoryBytes ?? 0,
+        bridgeRunning: workspace.id === 'cloud' ? state.bridge?.running === true : false
+      }
+    })
+  )
   const splittable = workspace.kind === 'web' && workspace.id !== 'browser'
 
   const open = (secondary: boolean): void => {
@@ -70,17 +117,15 @@ function LaunchCard({ workspace }: { workspace: WorkspaceDefinition }) {
       {workspace.id === 'cloud' ? (
         <p className="mt-2 text-2xs text-muted">
           Phone bridge:{' '}
-          <span className={bridge?.running ? 'text-online' : 'text-muted'}>
-            {bridge?.running ? 'running' : 'off'}
+          <span className={bridgeRunning ? 'text-online' : 'text-muted'}>
+            {bridgeRunning ? 'running' : 'off'}
           </span>
         </p>
       ) : null}
       <div className="mt-3 flex items-center justify-between gap-2">
         <span className="flex items-center gap-2">
           <KbdCombo combo={workspace.shortcut} />
-          <span className="font-mono text-2xs text-muted">
-            {formatBytes(state?.memoryBytes ?? 0)}
-          </span>
+          <span className="font-mono text-2xs text-muted">{formatBytes(memoryBytes)}</span>
         </span>
         <span className="inline-flex items-center gap-1 text-xs font-medium text-accent opacity-70 transition-opacity duration-150 group-hover:opacity-100">
           Open
@@ -89,7 +134,7 @@ function LaunchCard({ workspace }: { workspace: WorkspaceDefinition }) {
       </div>
     </div>
   )
-}
+})
 
 function T3PairingCard() {
   const pushToast = useShell((state) => state.pushToast)
@@ -155,14 +200,19 @@ function T3PairingCard() {
 }
 
 export function Home() {
-  const bootstrap = useShell((state) => state.bootstrap)
-  const settings = useShell((state) => state.settings)
-  const runtime = useShell((state) => state.runtime)
+  const { hostName, appVersion, electronVersion } = useShell(
+    useShallow((state) => ({
+      hostName: state.bootstrap?.hostName ?? 'this machine',
+      appVersion: state.bootstrap?.appVersion ?? '—',
+      electronVersion: state.bootstrap?.electronVersion ?? '—'
+    }))
+  )
+  const seenWelcome = useShell((state) => state.settings.seenWelcome)
+  const lastUrls = useShell((state) => state.settings.lastUrls)
   const pushToast = useShell((state) => state.pushToast)
 
   const now = new Date()
-  const hostName = bootstrap?.hostName ?? 'this machine'
-  const resumeEntries = Object.entries(settings.lastUrls)
+  const resumeEntries = Object.entries(lastUrls)
     .filter(([id]) => isWorkspaceId(id))
     .slice(0, 3)
 
@@ -193,16 +243,12 @@ export function Home() {
             <p className="mt-1 text-sm text-muted">{formatDate(now)}</p>
           </div>
           <div className="flex items-center gap-3">
-            <Badge variant="online" dot>
-              All systems warm
-            </Badge>
-            <span className="font-mono text-2xs text-muted" title="App memory">
-              {formatBytes(runtime?.appMemoryBytes ?? 0)}
-            </span>
+            <HomeSystemStatus />
+            <HomeMemoryBadge />
           </div>
         </header>
 
-        {!settings.seenWelcome ? <WelcomeCard /> : null}
+        {!seenWelcome ? <WelcomeCard /> : null}
 
         {/* Resume strip */}
         {resumeEntries.length > 0 ? (
@@ -286,7 +332,7 @@ export function Home() {
             </button>
           </span>
           <span className="font-mono text-2xs">
-            v{bootstrap?.appVersion ?? '1.0.1'} · Electron {bootstrap?.electronVersion ?? '—'}
+            v{appVersion} · Electron {electronVersion}
           </span>
         </footer>
       </div>

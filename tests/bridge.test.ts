@@ -5,21 +5,22 @@ import { PhoneBridge } from '../src/main/bridge'
 import type { SettingsStore } from '../src/main/settings-store'
 import type { RuntimeSnapshot } from '../src/shared/ipc'
 import { DEFAULT_SETTINGS } from '../src/shared/settings'
-import type { WorkspaceId } from '../src/shared/workspaces'
 
 const TOKEN = 'a1'.repeat(32)
+const TOKEN_2 = 'b2'.repeat(32)
 const HOST = 'QA-DESKTOP'
 
 interface FakeSettingsOptions {
   port: number
   enabled: boolean
+  regeneratedToken?: string
 }
 
 function fakeSettings(options: FakeSettingsOptions): SettingsStore {
   return {
     get: () => ({ ...DEFAULT_SETTINGS, bridgePort: options.port, bridgeEnabled: options.enabled }),
     ensureBridgeToken: async () => TOKEN,
-    regenerateBridgeToken: async () => TOKEN,
+    regenerateBridgeToken: async () => options.regeneratedToken ?? TOKEN_2,
     setSecret: async () => undefined,
     getSecret: () => null,
     deleteSecret: async () => undefined
@@ -92,7 +93,7 @@ afterEach(async () => {
 })
 
 describe('phone bridge integration', () => {
-  it('generates a bearer-protected pairing endpoint and QR code', async () => {
+  it('generates a bearer-protected pairing endpoint with masked status URLs and QR code', async () => {
     const port = await freePort()
     const onActivate = vi.fn()
     const onShare = vi.fn()
@@ -109,15 +110,26 @@ describe('phone bridge integration', () => {
     bridges.push(bridge)
 
     const status = await bridge.start(port)
+    const preview = `••••••••${TOKEN.slice(-4)}`
     expect(status.running).toBe(true)
     expect(status.error).toBeNull()
     expect(status.port).toBe(port)
-    expect(status.tokenPreview).toBe(`••••••••${TOKEN.slice(-4)}`)
+    expect(status.tokenPreview).toBe(preview)
     expect(status.fingerprint).toMatch(/^[A-F0-9]{4}-[A-F0-9]{4}$/)
+
+    // Status exposes only masked URLs (never raw bearer tokens)
+    expect(status.deepLink).not.toContain(TOKEN)
+    expect(status.fallbackUrl).not.toContain(TOKEN)
     expect(status.deepLink).toMatch(
-      new RegExp(`^antigravity://pair\\?url=http://\\d+\\.\\d+\\.\\d+\\.\\d+:${port}&token=${TOKEN}&name=${HOST}`)
+      new RegExp(`^antigravity://pair\\?url=http://\\d+\\.\\d+\\.\\d+\\.\\d+:${port}&token=${preview}&name=${HOST}`)
     )
-    expect(status.fallbackUrl).toMatch(new RegExp(`^http://\\d+\\.\\d+\\.\\d+\\.\\d+:${port}/#token=${TOKEN}$`))
+    expect(status.fallbackUrl).toMatch(
+      new RegExp(`^http://\\d+\\.\\d+\\.\\d+\\.\\d+:${port}/#token=${preview}$`)
+    )
+
+    // Main-only raw getters retain the full token for clipboard copy
+    expect(bridge.getRawDeepLink()).toContain(`token=${TOKEN}`)
+    expect(bridge.getRawFallbackUrl()).toContain(`#token=${TOKEN}`)
     expect(status.qrDataUrl?.startsWith('data:image/png;base64,')).toBe(true)
 
     const base = `http://127.0.0.1:${port}`
@@ -127,6 +139,10 @@ describe('phone bridge integration', () => {
 
     const unauthorized = await fetch(`${base}/api/status`)
     expect(unauthorized.status).toBe(401)
+
+    // HTTP /api/* routes reject ?token= query strings
+    const queryAuth = await fetch(`${base}/api/status?token=${TOKEN}`)
+    expect(queryAuth.status).toBe(401)
 
     const headers = { Authorization: `Bearer ${TOKEN}` }
     const details = await fetch(`${base}/api/status`, { headers })
@@ -157,14 +173,18 @@ describe('phone bridge integration', () => {
 
     const landing = await fetch(`${base}/`)
     expect(landing.status).toBe(200)
-    expect(await landing.text()).toContain('Phone Companion')
+    const landingHtml = await landing.text()
+    expect(landingHtml).toContain('Phone Companion')
+    expect(landingHtml).toContain('session token in its fragment')
+    expect(landingHtml).not.toContain('one-time token')
 
     const stopped = await bridge.stop()
     expect(stopped.running).toBe(false)
     expect(stopped.deepLink).toBeNull()
+    expect(bridge.getRawDeepLink()).toBeNull()
   })
 
-  it('accepts an authenticated WebSocket device and answers ping', async () => {
+  it('accepts an authenticated WebSocket device and answers ping with real RTT', async () => {
     const port = await freePort()
     const bridge = new PhoneBridge({
       settings: fakeSettings({ port, enabled: true }),
@@ -190,8 +210,40 @@ describe('phone bridge integration', () => {
     socket.send(JSON.stringify({ type: 'ping', t: sentAt }))
     const pong = await pongPromise
     expect(pong['t']).toBe(sentAt)
+    // Wait briefly for the WS-level ping/pong frame to record real RTT
+    await new Promise((resolve) => setTimeout(resolve, 40))
     expect(bridge.status().devices[0]?.pingMs).toBeGreaterThanOrEqual(0)
 
+    socket.close()
+  })
+
+  it('supports initial auth message authentication over WebSocket', async () => {
+    const port = await freePort()
+    const bridge = new PhoneBridge({
+      settings: fakeSettings({ port, enabled: true }),
+      hostName: HOST,
+      appVersion: '1.0.0',
+      getRuntime: runtime,
+      getShareInfo: () => ({ title: 'Home', url: null }),
+      onActivate: vi.fn(),
+      onShare: vi.fn(),
+      onStatus: () => undefined
+    })
+    bridges.push(bridge)
+    await bridge.start(port)
+
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+      headers: { Origin: `http://127.0.0.1:${port}` }
+    })
+    await new Promise<void>((resolve, reject) => {
+      socket.once('open', () => resolve())
+      socket.once('error', reject)
+    })
+    const helloPromise = waitForMessage(socket, (value) => value['type'] === 'hello')
+    socket.send(JSON.stringify({ type: 'auth', token: TOKEN, name: 'Browser Client' }))
+    const hello = await helloPromise
+    expect(hello['host']).toBe(HOST)
+    expect(bridge.status().devices[0]?.label).toBe('Browser Client')
     socket.close()
   })
 
@@ -213,5 +265,116 @@ describe('phone bridge integration', () => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=wrong`)
     const error = await new Promise<Error>((resolve) => socket.once('error', resolve))
     expect(error.message).toContain('401')
+  })
+
+  it('rejects WebSocket upgrades with an invalid cross-site Origin header', async () => {
+    const port = await freePort()
+    const bridge = new PhoneBridge({
+      settings: fakeSettings({ port, enabled: true }),
+      hostName: HOST,
+      appVersion: '1.0.0',
+      getRuntime: runtime,
+      getShareInfo: () => ({ title: 'Home', url: null }),
+      onActivate: vi.fn(),
+      onShare: vi.fn(),
+      onStatus: () => undefined
+    })
+    bridges.push(bridge)
+    await bridge.start(port)
+
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${TOKEN}`, {
+      headers: { Origin: 'https://evil.example.com' }
+    })
+    const error = await new Promise<Error>((resolve) => socket.once('error', resolve))
+    expect(error.message).toContain('403')
+  })
+
+  it('closes active WebSocket clients with code 4001 on regenerateToken()', async () => {
+    const port = await freePort()
+    const bridge = new PhoneBridge({
+      settings: fakeSettings({ port, enabled: true, regeneratedToken: TOKEN_2 }),
+      hostName: HOST,
+      appVersion: '1.0.0',
+      getRuntime: runtime,
+      getShareInfo: () => ({ title: 'Home', url: null }),
+      onActivate: vi.fn(),
+      onShare: vi.fn(),
+      onStatus: () => undefined
+    })
+    bridges.push(bridge)
+    await bridge.start(port)
+
+    const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?token=${TOKEN}&name=OldPhone`)
+    await waitForMessage(socket, (value) => value['type'] === 'hello')
+    expect(bridge.status().devices).toHaveLength(1)
+
+    const closeEvent = new Promise<{ code: number; reason: string }>((resolve) => {
+      socket.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }))
+    })
+
+    const nextStatus = await bridge.regenerateToken()
+    expect(nextStatus.devices).toHaveLength(0)
+    expect(nextStatus.tokenPreview).toBe(`••••••••${TOKEN_2.slice(-4)}`)
+
+    const closed = await closeEvent
+    expect(closed.code).toBe(4001)
+    expect(closed.reason).toBe('Token regenerated')
+  })
+
+  it('responds 413 Payload Too Large for oversize HTTP request bodies', async () => {
+    const port = await freePort()
+    const bridge = new PhoneBridge({
+      settings: fakeSettings({ port, enabled: true }),
+      hostName: HOST,
+      appVersion: '1.0.0',
+      getRuntime: runtime,
+      getShareInfo: () => ({ title: 'Home', url: null }),
+      onActivate: vi.fn(),
+      onShare: vi.fn(),
+      onStatus: () => undefined
+    })
+    bridges.push(bridge)
+    await bridge.start(port)
+
+    const oversize = JSON.stringify({ text: 'x'.repeat(20_000) })
+    const response = await fetch(`http://127.0.0.1:${port}/api/share`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      body: oversize
+    })
+    expect(response.status).toBe(413)
+  })
+
+  it('rate limits repeated failed authentication attempts with 429', async () => {
+    const port = await freePort()
+    const bridge = new PhoneBridge({
+      settings: fakeSettings({ port, enabled: true }),
+      hostName: HOST,
+      appVersion: '1.0.0',
+      getRuntime: runtime,
+      getShareInfo: () => ({ title: 'Home', url: null }),
+      onActivate: vi.fn(),
+      onShare: vi.fn(),
+      onStatus: () => undefined
+    })
+    bridges.push(bridge)
+    await bridge.start(port)
+
+    const base = `http://127.0.0.1:${port}`
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const res = await fetch(`${base}/api/status`, {
+        headers: { Authorization: 'Bearer wrong-token' }
+      })
+      expect(res.status).toBe(401)
+    }
+
+    const limited = await fetch(`${base}/api/status`, {
+      headers: { Authorization: `Bearer ${TOKEN}` }
+    })
+    expect(limited.status).toBe(429)
+    expect(limited.headers.get('retry-after')).toBe('60')
   })
 })

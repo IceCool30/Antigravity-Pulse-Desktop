@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { Cloud, MonitorSmartphone, Play, Square } from 'lucide-react'
 import { errorMessage, invoke } from '../../lib/api'
 import { useShell } from '../../store/shell'
@@ -9,20 +10,26 @@ import { Toggle } from '../ui/Toggle'
 import { SectionHint, SectionTitle, SettingRow } from './SettingRow'
 
 export function PhoneCloudSection() {
-  const settings = useShell((state) => state.settings)
-  const bridge = useShell((state) => state.bridge)
+  const { bridgeEnabled, bridgePort, running, starting } = useShell(
+    useShallow((state) => ({
+      bridgeEnabled: state.settings.bridgeEnabled,
+      bridgePort: state.settings.bridgePort,
+      running: state.bridge?.running === true,
+      starting: state.bridge?.starting === true
+    }))
+  )
   const cloudAccount = useShell((state) => state.cloudAccount)
   const patchSettings = useShell((state) => state.patchSettings)
   const togglePhone = useShell((state) => state.togglePhone)
   const closeSettings = useShell((state) => state.closeSettings)
   const pushToast = useShell((state) => state.pushToast)
-  const [portDraft, setPortDraft] = useState(String(settings.bridgePort))
+  const [portDraft, setPortDraft] = useState(String(bridgePort))
   const [portError, setPortError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
-    setPortDraft(String(settings.bridgePort))
-  }, [settings.bridgePort])
+    setPortDraft(String(bridgePort))
+  }, [bridgePort])
 
   const applyPort = async (): Promise<void> => {
     const port = Number(portDraft)
@@ -31,10 +38,16 @@ export function PhoneCloudSection() {
       return
     }
     setPortError(null)
+    if (!running) {
+      patchSettings({ bridgePort: port })
+      pushToast({ title: `Bridge port set to ${port}`, kind: 'success' })
+      return
+    }
     setBusy(true)
     try {
-      patchSettings({ bridgePort: port })
       await invoke('bridge:restart', { port })
+      patchSettings({ bridgePort: port })
+      pushToast({ title: `Bridge restarted on port ${port}`, kind: 'success' })
     } catch (caught) {
       pushToast({ title: 'Bridge restart failed', body: errorMessage(caught), kind: 'error' })
     } finally {
@@ -73,7 +86,7 @@ export function PhoneCloudSection() {
         control={
           <Toggle
             label="Enable phone bridge"
-            checked={settings.bridgeEnabled}
+            checked={bridgeEnabled}
             onChange={(checked) => patchSettings({ bridgeEnabled: checked })}
           />
         }
@@ -100,21 +113,21 @@ export function PhoneCloudSection() {
           />
         </Field>
         <Button variant="outline" size="sm" className="mb-0.5" loading={busy} onClick={() => void applyPort()}>
-          Apply & restart
+          {running ? 'Apply & restart' : 'Save port'}
         </Button>
         <span className="mb-0.5 ml-auto flex items-center gap-2">
-          {bridge?.running ? (
+          {running ? (
             <Badge variant="online" dot>
               Running
             </Badge>
-          ) : bridge?.starting ? (
+          ) : starting ? (
             <Badge variant="warning" dot>
               Starting
             </Badge>
           ) : (
             <Badge>Off</Badge>
           )}
-          {bridge?.running ? (
+          {running ? (
             <Button
               variant="outline"
               size="sm"
@@ -150,17 +163,6 @@ export function PhoneCloudSection() {
           >
             Open Phone Companion
           </Button>
-        }
-      />
-      <SettingRow
-        title="Notifications"
-        description="Native toasts for crashes, shares, and bridge events."
-        control={
-          <Toggle
-            label="Notifications"
-            checked={settings.notificationsEnabled}
-            onChange={(checked) => patchSettings({ notificationsEnabled: checked })}
-          />
         }
       />
       <SettingRow

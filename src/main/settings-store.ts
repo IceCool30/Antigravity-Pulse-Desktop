@@ -1,7 +1,7 @@
-import { app, safeStorage } from 'electron'
+import { safeStorage } from 'electron'
 import { randomBytes } from 'node:crypto'
 import { promises as fs } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   DEFAULT_SETTINGS,
   SETTINGS_VERSION,
@@ -41,6 +41,15 @@ function decodeSecret(stored: string): string | null {
   }
 }
 
+function isEnoent(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'ENOENT'
+  )
+}
+
 /**
  * Local-only settings plus a DPAPI-backed secret vault. Cloud sync never reads
  * from here: Firestore documents always carry `authToken: ""`.
@@ -52,6 +61,9 @@ export class SettingsStore {
   private vault: VaultFile = { version: 1, values: {} }
   private settingsTimer: NodeJS.Timeout | null = null
   private vaultTimer: NodeJS.Timeout | null = null
+  private settingsWriteQueue: Promise<void> = Promise.resolve()
+  private vaultWriteQueue: Promise<void> = Promise.resolve()
+  private tempCounter = 0
   private loaded = false
 
   constructor(userDataPath: string) {
@@ -60,11 +72,15 @@ export class SettingsStore {
   }
 
   get encryptionAvailable(): boolean {
+    return this.isVaultEncrypted()
+  }
+
+  isVaultEncrypted(): boolean {
     return safeStorage.isEncryptionAvailable()
   }
 
   async load(): Promise<void> {
-    await fs.mkdir(app.getPath('userData'), { recursive: true })
+    await fs.mkdir(dirname(this.settingsPath), { recursive: true })
 
     try {
       const text = await fs.readFile(this.settingsPath, 'utf8')
@@ -77,7 +93,11 @@ export class SettingsStore {
       ) {
         await this.writeSettings()
       }
-    } catch {
+    } catch (error) {
+      if (!isEnoent(error)) {
+        const backupPath = `${this.settingsPath}.corrupt.${Date.now()}`
+        await fs.rename(this.settingsPath, backupPath).catch(() => undefined)
+      }
       this.settings = { ...DEFAULT_SETTINGS }
       await this.writeSettings()
     }
@@ -174,26 +194,38 @@ export class SettingsStore {
     }, 120)
   }
 
-  private async writeSettings(): Promise<void> {
-    const temporary = `${this.settingsPath}.tmp`
-    try {
-      await fs.mkdir(app.getPath('userData'), { recursive: true })
-      await fs.writeFile(temporary, `${JSON.stringify(this.settings, null, 2)}\n`, 'utf8')
-      await fs.rename(temporary, this.settingsPath)
-    } catch (error) {
-      console.error('[settings] failed to persist settings', error)
-    }
+  private writeSettings(): Promise<void> {
+    const snapshot = `${JSON.stringify(this.settings, null, 2)}\n`
+    const next = this.settingsWriteQueue.then(async () => {
+      const temporary = `${this.settingsPath}.${process.pid}.${++this.tempCounter}.tmp`
+      try {
+        await fs.mkdir(dirname(this.settingsPath), { recursive: true })
+        await fs.writeFile(temporary, snapshot, 'utf8')
+        await fs.rename(temporary, this.settingsPath)
+      } catch (error) {
+        await fs.unlink(temporary).catch(() => undefined)
+        console.error('[settings] failed to persist settings', error)
+      }
+    })
+    this.settingsWriteQueue = next.catch(() => undefined)
+    return next
   }
 
-  private async writeVault(): Promise<void> {
-    const temporary = `${this.vaultPath}.tmp`
-    try {
-      await fs.mkdir(app.getPath('userData'), { recursive: true })
-      await fs.writeFile(temporary, `${JSON.stringify(this.vault, null, 2)}\n`, 'utf8')
-      await fs.rename(temporary, this.vaultPath)
-    } catch (error) {
-      console.error('[settings] failed to persist vault', error)
-    }
+  private writeVault(): Promise<void> {
+    const snapshot = `${JSON.stringify(this.vault, null, 2)}\n`
+    const next = this.vaultWriteQueue.then(async () => {
+      const temporary = `${this.vaultPath}.${process.pid}.${++this.tempCounter}.tmp`
+      try {
+        await fs.mkdir(dirname(this.vaultPath), { recursive: true })
+        await fs.writeFile(temporary, snapshot, { encoding: 'utf8', mode: 0o600 })
+        await fs.rename(temporary, this.vaultPath)
+      } catch (error) {
+        await fs.unlink(temporary).catch(() => undefined)
+        console.error('[settings] failed to persist vault', error)
+      }
+    })
+    this.vaultWriteQueue = next.catch(() => undefined)
+    return next
   }
 
   async flush(): Promise<void> {

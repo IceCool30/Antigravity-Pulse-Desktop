@@ -106,7 +106,7 @@ export interface UpdateStatus {
 
 export interface GoogleTokens {
   idToken: string
-  accessToken: string
+  accessToken?: string
   expiresAt: number
   email: string | null
   name: string | null
@@ -129,6 +129,7 @@ export interface BootstrapInfo {
   update: UpdateStatus
   paths: { userData: string; downloads: string }
   googleConfigured: boolean
+  vaultEncrypted?: boolean
   hostName: string
   maximized: boolean
 }
@@ -184,6 +185,7 @@ export interface CommandMap {
 
   'vault:setProfileToken': { req: { profileId: string; token: string }; res: void }
   'vault:getProfileToken': { req: { profileId: string }; res: string | null }
+  'vault:hasProfileToken': { req: { profileId: string }; res: boolean }
   'vault:deleteProfileToken': { req: { profileId: string }; res: void }
 
   'bridge:start': { req: void; res: BridgeStatus }
@@ -191,6 +193,8 @@ export interface CommandMap {
   'bridge:restart': { req: { port?: number }; res: BridgeStatus }
   'bridge:regenerateToken': { req: void; res: BridgeStatus }
   'bridge:status': { req: void; res: BridgeStatus }
+  'bridge:copyDeepLink': { req: void; res: void }
+  'bridge:copyFallbackUrl': { req: void; res: void }
   'bridge:alert': { req: { title: string; body: string; kind?: string }; res: void }
   'bridge:shareActive': { req: void; res: void }
 }
@@ -236,12 +240,15 @@ export const COMMAND_CHANNELS = [
   'auth:cancel',
   'vault:setProfileToken',
   'vault:getProfileToken',
+  'vault:hasProfileToken',
   'vault:deleteProfileToken',
   'bridge:start',
   'bridge:stop',
   'bridge:restart',
   'bridge:regenerateToken',
   'bridge:status',
+  'bridge:copyDeepLink',
+  'bridge:copyFallbackUrl',
   'bridge:alert',
   'bridge:shareActive'
 ] as const satisfies readonly (keyof CommandMap)[]

@@ -49,12 +49,11 @@ export interface Toast {
 }
 
 export interface CloudAccount {
+  uid: string
   email: string | null
   name: string | null
   picture: string | null
 }
-
-export type CloudConnection = 'connecting' | 'live' | 'cached' | 'offline'
 
 export interface FindState {
   active: boolean
@@ -96,7 +95,8 @@ interface ShellState {
 
   toasts: Toast[]
   cloudAccount: CloudAccount | null
-  cloudConnection: CloudConnection
+  cloudAuthReady: boolean
+  cloudAuthError: string | null
 
   seed: (info: BootstrapInfo) => void
   setBootError: (message: string | null) => void
@@ -133,8 +133,7 @@ interface ShellState {
   requestFindFocus: () => void
   requestAddressFocus: () => void
 
-  setCloudAccount: (account: CloudAccount | null) => void
-  setCloudConnection: (connection: CloudConnection) => void
+  setCloudAuth: (account: CloudAccount | null, error?: string | null) => void
 }
 
 /* ── Module-level timers (kept out of reactive state) ──────────────────────── */
@@ -170,7 +169,18 @@ export const useShell = create<ShellState>()((set, get) => {
     toastSequence += 1
     const id = toastSequence
     const entry: Toast = { id, ...toast }
-    set({ toasts: [...get().toasts.slice(-3), entry] })
+    const current = get().toasts
+    if (current.length >= 4) {
+      const evicted = current.slice(0, current.length - 3)
+      for (const old of evicted) {
+        const oldTimer = toastTimers.get(old.id)
+        if (oldTimer) {
+          clearTimeout(oldTimer)
+          toastTimers.delete(old.id)
+        }
+      }
+    }
+    set({ toasts: [...current.slice(-3), entry] })
     const timer = setTimeout(() => get().dismissToast(id), 5000)
     toastTimers.set(id, timer)
   }
@@ -261,7 +271,8 @@ export const useShell = create<ShellState>()((set, get) => {
 
     toasts: [],
     cloudAccount: null,
-    cloudConnection: 'connecting',
+    cloudAuthReady: false,
+    cloudAuthError: null,
 
     seed: (info) => {
       set({
@@ -286,14 +297,23 @@ export const useShell = create<ShellState>()((set, get) => {
       switch (event.type) {
         case 'runtime': {
           const runtime = event.payload
-          set({ runtime })
+          const update: Partial<ShellState> = { runtime }
           // Split collapsed elsewhere: fall back to the persisted ratio.
-          if (!runtime.split) set({ splitRatio: get().settings.splitRatio })
+          if (!runtime.split) update.splitRatio = get().settings.splitRatio
+          if (runtime.activeId !== 'browser' && get().findUiOpen) update.findUiOpen = false
+          set(update)
           break
         }
-        case 'settings':
-          set({ settings: event.payload, railExpanded: event.payload.railExpanded })
+        case 'settings': {
+          const hasPending = Object.keys(pendingPatch).length > 0
+          const merged = hasPending ? applySettingsPatch(event.payload, pendingPatch) : event.payload
+          if ('railExpanded' in pendingPatch) {
+            set({ settings: merged })
+          } else {
+            set({ settings: merged, railExpanded: merged.railExpanded })
+          }
           break
+        }
         case 'bridge':
           set({ bridge: event.payload })
           break
@@ -390,13 +410,19 @@ export const useShell = create<ShellState>()((set, get) => {
       if (Object.keys(patch).length === 0) return
       try {
         const next = await invoke('settings:update', patch)
-        set({ settings: next })
+        const merged = Object.keys(pendingPatch).length > 0 ? applySettingsPatch(next, pendingPatch) : next
+        set({ settings: merged })
       } catch (error) {
         reportError(error, 'Could not save settings')
       }
     },
 
     resetSettings: async () => {
+      if (settingsTimer) {
+        clearTimeout(settingsTimer)
+        settingsTimer = null
+      }
+      pendingPatch = {}
       try {
         const next = await invoke('settings:reset', undefined)
         set({ settings: next, railExpanded: next.railExpanded, splitRatio: next.splitRatio })
@@ -413,8 +439,13 @@ export const useShell = create<ShellState>()((set, get) => {
      * Main broadcasts the event back; `displayToast` does the rendering.
      */
     pushToast: (toast) => {
-      void invoke('app:toast', toast).catch(() => {
-        displayToast({ title: 'Notification', body: toast.title, kind: 'error' })
+      const normalized = {
+        title: toast.title,
+        body: toast.body ?? '',
+        kind: toast.kind
+      }
+      void invoke('app:toast', normalized).catch(() => {
+        displayToast(normalized)
       })
     },
 
@@ -435,7 +466,7 @@ export const useShell = create<ShellState>()((set, get) => {
       set({ findUiOpen: true, findFocusNonce: get().findFocusNonce + 1 }),
     requestAddressFocus: () => set({ addressFocusNonce: get().addressFocusNonce + 1 }),
 
-    setCloudAccount: (account) => set({ cloudAccount: account }),
-    setCloudConnection: (connection) => set({ cloudConnection: connection })
+    setCloudAuth: (account, error = null) =>
+      set({ cloudAccount: account, cloudAuthReady: true, cloudAuthError: error })
   }
 })

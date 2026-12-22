@@ -2,12 +2,14 @@ import { shell } from 'electron'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createServer, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { escapeHtml } from '@shared/html'
 import type { GoogleTokens } from '@shared/ipc'
 
 const AUTH_ENDPOINT = 'https://accounts.google.com/o/oauth2/v2/auth'
 const TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
 const SCOPES = 'openid email profile'
 const TIMEOUT_MS = 5 * 60_000
+const VALID_ISSUERS = new Set(['https://accounts.google.com', 'accounts.google.com'])
 
 interface PendingSession {
   cancel: (reason: string) => void
@@ -21,34 +23,65 @@ interface TokenResponse {
   error_description?: string
 }
 
+interface DecodedIdentity {
+  valid: boolean
+  email: string | null
+  name: string | null
+  picture: string | null
+}
+
 function base64url(buffer: Buffer): string {
   return buffer.toString('base64url')
 }
 
-function decodeIdentity(idToken: string): {
-  email: string | null
-  name: string | null
-  picture: string | null
-} {
+function constantTimeEqualUtf8(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8')
+  const bufB = Buffer.from(b, 'utf8')
+  if (bufA.length !== bufB.length) return false
+  try {
+    return timingSafeEqual(bufA, bufB)
+  } catch {
+    return false
+  }
+}
+
+function decodeIdentity(
+  idToken: string,
+  expectedNonce: string,
+  expectedClientId: string
+): DecodedIdentity {
   try {
     const payload = idToken.split('.')[1]
-    if (!payload) return { email: null, name: null, picture: null }
-    const json = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Record<string, unknown>
+    if (!payload) return { valid: false, email: null, name: null, picture: null }
+    const json = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >
+    const iss = typeof json.iss === 'string' ? json.iss : ''
+    const aud = typeof json.aud === 'string' ? json.aud : ''
+    const nonce = typeof json.nonce === 'string' ? json.nonce : ''
+    const valid =
+      VALID_ISSUERS.has(iss) &&
+      aud === expectedClientId &&
+      constantTimeEqualUtf8(nonce, expectedNonce)
     return {
+      valid,
       email: typeof json.email === 'string' ? json.email : null,
       name: typeof json.name === 'string' ? json.name : null,
       picture: typeof json.picture === 'string' ? json.picture : null
     }
   } catch {
-    return { email: null, name: null, picture: null }
+    return { valid: false, email: null, name: null, picture: null }
   }
 }
 
-function resultPage(title: string, message: string, ok: boolean): string {
+function resultPage(title: string, message: string, ok: boolean, scriptNonce: string): string {
   const accent = ok ? '#FFC799' : '#EF4444'
+  const safeTitle = escapeHtml(title)
+  const safeMessage = escapeHtml(message)
   return `<!doctype html><html lang="en"><head><meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>${title} · Antigravity Pulse</title>
+<title>${safeTitle} · Antigravity Pulse</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -64,26 +97,37 @@ function resultPage(title: string, message: string, ok: boolean): string {
   p { color: rgba(255,255,255,.72); line-height: 1.6; font-size: 14px; margin: 0 0 22px; }
   .hint { font: 11px/1.6 ui-monospace, "Cascadia Code", monospace; color: ${accent}; letter-spacing: .08em;
     text-transform: uppercase; }
-</style></head><body><div class="card"><div class="mark"></div><h1>${title}</h1><p>${message}</p>
+</style></head><body><div class="card"><div class="mark"></div><h1>${safeTitle}</h1><p>${safeMessage}</p>
 <p class="hint">Antigravity Pulse Desktop · you can close this tab</p></div>
-<script>setTimeout(() => window.close(), 2200)</script></body></html>`
+<script nonce="${scriptNonce}">setTimeout(() => window.close(), 2200)</script></body></html>`
 }
 
-function respondHtml(response: ServerResponse, status: number, html: string): void {
+function respondHtml(
+  response: ServerResponse,
+  status: number,
+  title: string,
+  message: string,
+  ok: boolean
+): void {
+  const scriptNonce = base64url(randomBytes(16))
+  const html = resultPage(title, message, ok, scriptNonce)
   response.writeHead(status, {
     'Content-Type': 'text/html; charset=utf-8',
     'Cache-Control': 'no-store',
     Connection: 'close',
     'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer'
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy':
+      `default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; ` +
+      "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
   })
   response.end(html)
 }
 
 /**
- * System-browser loopback OAuth with PKCE. The embedded webview never sees the
- * consent screen; tokens are exchanged in main and handed to Firebase Auth in
- * the sandboxed renderer via `signInWithCredential`.
+ * System-browser loopback OAuth with PKCE + OIDC nonce. The embedded webview
+ * never sees the consent screen; tokens are exchanged in main and handed to
+ * Firebase Auth in the sandboxed renderer via `signInWithCredential`.
  */
 export class GoogleAuthBroker {
   private pending: PendingSession | null = null
@@ -124,21 +168,39 @@ export class GoogleAuthBroker {
       const verifier = base64url(randomBytes(48))
       const challenge = base64url(createHash('sha256').update(verifier).digest())
       const state = base64url(randomBytes(32))
+      const nonce = base64url(randomBytes(32))
 
       let server: Server | null = null
       let timer: NodeJS.Timeout | null = null
       let settled = false
 
-      const settle = (error: Error | null, tokens?: GoogleTokens): void => {
-        if (settled) return
-        settled = true
-        this.pending = null
-        if (timer) clearTimeout(timer)
+      const closeServer = (): void => {
         try {
           server?.closeAllConnections?.()
           server?.close()
         } catch {
           /* socket already closed */
+        }
+      }
+
+      const settle = (
+        error: Error | null,
+        tokens?: GoogleTokens,
+        activeResponse?: ServerResponse
+      ): void => {
+        if (settled) return
+        settled = true
+        this.pending = null
+        if (timer) clearTimeout(timer)
+        if (activeResponse && !activeResponse.writableFinished) {
+          const closeTimer = setTimeout(closeServer, 500)
+          closeTimer.unref?.()
+          activeResponse.once('finish', () => {
+            clearTimeout(closeTimer)
+            closeServer()
+          })
+        } else {
+          closeServer()
         }
         if (error) reject(error)
         else if (tokens) resolve(tokens)
@@ -155,35 +217,55 @@ export class GoogleAuthBroker {
             return
           }
 
+          if (request.method !== 'GET') {
+            respondHtml(
+              response,
+              400,
+              'Invalid request',
+              'Only GET callbacks are accepted during Google sign-in.',
+              false
+            )
+            return
+          }
+
+          const receivedState = requestUrl.searchParams.get('state') ?? ''
+          if (!constantTimeEqualUtf8(receivedState, state)) {
+            respondHtml(
+              response,
+              400,
+              'State check failed',
+              'The callback was not started by this app. Try again.',
+              false
+            )
+            return
+          }
+
           const error = requestUrl.searchParams.get('error')
           if (error) {
             respondHtml(
               response,
               400,
-              resultPage('Sign-in cancelled', 'Google did not finish the handshake. Nothing was stored.', false)
+              'Sign-in cancelled',
+              'Google did not finish the handshake. Nothing was stored.',
+              false
             )
-            settle(new Error(error === 'access_denied' ? 'Google sign-in was declined.' : 'Google sign-in failed.'))
-            return
-          }
-
-          const receivedState = requestUrl.searchParams.get('state') ?? ''
-          const stateOk =
-            receivedState.length === state.length &&
-            timingSafeEqual(Buffer.from(receivedState), Buffer.from(state))
-          if (!stateOk) {
-            respondHtml(
-              response,
-              400,
-              resultPage('State check failed', 'The callback was not started by this app. Try again.', false)
+            settle(
+              new Error(error === 'access_denied' ? 'Google sign-in was declined.' : 'Google sign-in failed.'),
+              undefined,
+              response
             )
-            settle(new Error('OAuth state verification failed.'))
             return
           }
 
           const code = requestUrl.searchParams.get('code')
           if (!code) {
-            respondHtml(response, 400, resultPage('Missing code', 'Google did not return an authorization code.', false))
-            settle(new Error('Google did not return an authorization code.'))
+            respondHtml(
+              response,
+              400,
+              'Missing code',
+              'Google did not return an authorization code.',
+              false
+            )
             return
           }
 
@@ -215,41 +297,57 @@ export class GoogleAuthBroker {
               respondHtml(
                 response,
                 502,
-                resultPage('Sign-in could not complete', 'The token exchange failed. Return to the app and try again.', false)
+                'Sign-in could not complete',
+                'The token exchange failed. Return to the app and try again.',
+                false
               )
-              settle(new Error(`Google token exchange failed: ${detail}`))
+              settle(new Error(`Google token exchange failed: ${detail}`), undefined, response)
               return
             }
-            const identity = decodeIdentity(payload.id_token)
+            const identity = decodeIdentity(payload.id_token, nonce, this.clientId)
+            if (!identity.valid) {
+              respondHtml(
+                response,
+                502,
+                'Verification failed',
+                'The Google identity token failed verification. Return to the app and try again.',
+                false
+              )
+              settle(new Error('Google ID token failed issuer, audience, or nonce verification.'), undefined, response)
+              return
+            }
             respondHtml(
               response,
               200,
-              resultPage(
-                'Signed in with Google',
-                'Antigravity Pulse now has an ID token for Firebase Auth. This browser tab can close.',
-                true
-              )
+              'Signed in with Google',
+              'Antigravity Pulse now has an ID token for Firebase Auth. This browser tab can close.',
+              true
             )
-            settle(null, {
-              idToken: payload.id_token,
-              accessToken: payload.access_token ?? '',
-              expiresAt: Date.now() + Math.max(60, payload.expires_in ?? 3600) * 1000,
-              email: identity.email,
-              name: identity.name,
-              picture: identity.picture
-            })
+            settle(
+              null,
+              {
+                idToken: payload.id_token,
+                expiresAt: Date.now() + Math.max(60, payload.expires_in ?? 3600) * 1000,
+                email: identity.email,
+                name: identity.name,
+                picture: identity.picture
+              },
+              response
+            )
           } catch {
             respondHtml(
               response,
               502,
-              resultPage('Network error', 'Could not reach Google. Check your connection and try again.', false)
+              'Network error',
+              'Could not reach Google. Check your connection and try again.',
+              false
             )
-            settle(new Error('Could not reach Google to exchange the sign-in code.'))
+            settle(new Error('Could not reach Google to exchange the sign-in code.'), undefined, response)
           }
         })().catch(() => {
           if (!response.headersSent) response.writeHead(500, { Connection: 'close' })
           response.end('Sign-in error')
-          settle(new Error('Unexpected error during Google sign-in.'))
+          settle(new Error('Unexpected error during Google sign-in.'), undefined, response)
         })
       })
 
@@ -275,6 +373,7 @@ export class GoogleAuthBroker {
         authUrl.searchParams.set('response_type', 'code')
         authUrl.searchParams.set('scope', SCOPES)
         authUrl.searchParams.set('state', state)
+        authUrl.searchParams.set('nonce', nonce)
         authUrl.searchParams.set('code_challenge', challenge)
         authUrl.searchParams.set('code_challenge_method', 'S256')
         authUrl.searchParams.set('prompt', 'select_account')

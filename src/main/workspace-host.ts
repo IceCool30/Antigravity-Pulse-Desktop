@@ -10,7 +10,6 @@ import {
 import {
   BROWSER_CHROME_HEIGHT,
   RAIL_COLLAPSED_WIDTH,
-  SPLIT_GAP,
   computeWorkspaceLayout,
   type Rect,
   type WorkspaceLayout
@@ -31,11 +30,12 @@ import {
 import {
   isAllowedExternalUrl,
   isAuthResumeUrl,
+  isBlockedHostname,
   normalizePairingUrl,
   stripUrlSecrets
 } from '@shared/validation'
 import { PulseBrowser } from './pulse-browser'
-import { authPopupOptions, bindAuthPopupWindow, isAuthPopupUrl } from './popups'
+import { authPopupOptions, bindAuthPopupWindow, canOpenAuthPopup, isAuthPopupUrl } from './popups'
 import { browserUserAgent, browserWebPreferences, partitionFor, workspaceSession } from './sessions'
 
 export interface WorkspaceHostOptions {
@@ -54,10 +54,35 @@ export interface WorkspaceHostOptions {
 
 const SHARE_BLANK = 'pulse://home'
 
+function isSafeNavigationUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return !isBlockedHostname(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+function sameRect(a: Rect | undefined, b: Rect): boolean {
+  if (!a) return false
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+}
+
+function sameOrigin(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin
+  } catch {
+    return false
+  }
+}
+
 export class WorkspaceHost {
   readonly browser: PulseBrowser
   private readonly options: WorkspaceHostOptions
   private readonly views = new Map<WorkspaceId, WebContentsView>()
+  private readonly viewVisible = new Map<WorkspaceId, boolean>()
+  private readonly viewBounds = new Map<WorkspaceId, Rect>()
   private readonly states: Record<string, WorkspaceRuntimeState> = {}
   private readonly startedAt = Date.now()
   private activeId: WorkspaceId | null = null
@@ -70,10 +95,17 @@ export class WorkspaceHost {
   private currentSplit = false
   private appMemoryBytes = 0
   private emitTimer: NodeJS.Timeout | null = null
+  private resizeTimer: NodeJS.Timeout | null = null
   private metricsTimer: NodeJS.Timeout | null = null
   private readonly persistTimers = new Map<WorkspaceId, NodeJS.Timeout>()
   private destroyed = false
-  private readonly onResize = (): void => this.layout()
+  private readonly onResize = (): void => {
+    if (this.destroyed || this.resizeTimer) return
+    this.resizeTimer = setTimeout(() => {
+      this.resizeTimer = null
+      this.layout()
+    }, 16)
+  }
 
   constructor(options: WorkspaceHostOptions) {
     this.options = options
@@ -195,7 +227,6 @@ export class WorkspaceHost {
     if (id === null) {
       this.activeId = null
       this.secondaryId = null
-      this.browser.setActive(false)
       this.options.saveSettings({ lastWorkspaceId: null, lastSecondaryId: null })
       this.layout()
       this.emitNow()
@@ -367,7 +398,7 @@ export class WorkspaceHost {
     if (!target) return 0
     const current = this.states[target]?.zoom ?? 0
     const next =
-      direction === 'reset' ? 0 : Math.min(5, Math.max(-3, current + (direction === 'in' ? 0.5 : -0.5)))
+      direction === 'reset' ? 0 : Math.min(5, Math.max(-5, current + (direction === 'in' ? 0.5 : -0.5)))
     if (target === 'browser') {
       const contents = this.browser.activeTabView()?.webContents
       if (contents && !contents.isDestroyed()) contents.setZoomLevel(next)
@@ -450,6 +481,8 @@ export class WorkspaceHost {
   destroy(): void {
     this.destroyed = true
     this.options.window.off('resize', this.onResize)
+    if (this.resizeTimer) clearTimeout(this.resizeTimer)
+    this.resizeTimer = null
     if (this.metricsTimer) clearInterval(this.metricsTimer)
     if (this.emitTimer) clearTimeout(this.emitTimer)
     for (const timer of this.persistTimers.values()) clearTimeout(timer)
@@ -473,7 +506,12 @@ export class WorkspaceHost {
 
   private resumeUrl(id: WorkspaceId): string {
     const settings = this.options.getSettings()
+    const override = settings.workspaceUrls[id]?.trim()
     const last = settings.lastUrls[id]
+    if (override) {
+      if (last && /^https?:\/\//i.test(last) && sameOrigin(last, override)) return last
+      return override
+    }
     if (last && /^https?:\/\//i.test(last)) return last
     return workspaceUrl(id, settings.workspaceUrls)
   }
@@ -494,6 +532,7 @@ export class WorkspaceHost {
     view.setVisible(false)
     this.options.window.contentView.addChildView(view)
     this.views.set(id, view)
+    this.viewVisible.set(id, false)
 
     const initialUrl = this.resumeUrl(id)
     this.states[id] = {
@@ -523,8 +562,19 @@ export class WorkspaceHost {
     const workspace = getWorkspace(id)
     this.options.bindShortcuts(contents)
 
+    contents.on('will-navigate', (event, targetUrl) => {
+      if (!isSafeNavigationUrl(targetUrl)) event.preventDefault()
+    })
+    contents.on('will-redirect', (event, targetUrl) => {
+      if (!isSafeNavigationUrl(targetUrl)) event.preventDefault()
+    })
+    contents.on('will-attach-webview', (event) => {
+      event.preventDefault()
+    })
+
     contents.setWindowOpenHandler(({ url }) => {
       if (isAuthPopupUrl(url)) {
+        if (!canOpenAuthPopup()) return { action: 'deny' }
         return {
           action: 'allow',
           overrideBrowserWindowOptions: authPopupOptions(partition, this.options.window)
@@ -574,6 +624,7 @@ export class WorkspaceHost {
         error: `${errorDescription || 'Page failed to load'} (${errorCode})`
       }
       view.setVisible(false)
+      this.viewVisible.set(id, false)
       this.scheduleEmit()
     })
     contents.on('render-process-gone', (_event, details) => {
@@ -587,6 +638,7 @@ export class WorkspaceHost {
         error: `Renderer stopped (${details.reason}).`
       }
       view.setVisible(false)
+      this.viewVisible.set(id, false)
       this.scheduleEmit()
       this.options.onCrash(
         `${workspace.name} crashed`,
@@ -709,6 +761,17 @@ export class WorkspaceHost {
     this.scheduleEmit()
   }
 
+  private applyViewLayout(id: WorkspaceId, view: WebContentsView, visible: boolean, bounds?: Rect): void {
+    if (visible && bounds && !sameRect(this.viewBounds.get(id), bounds)) {
+      view.setBounds(bounds)
+      this.viewBounds.set(id, { ...bounds })
+    }
+    if (this.viewVisible.get(id) !== visible) {
+      view.setVisible(visible)
+      this.viewVisible.set(id, visible)
+    }
+  }
+
   private layout(): void {
     if (this.destroyed || this.options.window.isDestroyed()) return
     const [width, height] = this.options.window.getContentSize()
@@ -742,8 +805,7 @@ export class WorkspaceHost {
         const view = this.views.get(this.activeId)
         const state = this.states[this.activeId]
         if (view && state && !state.crashed && !state.error) {
-          view.setBounds(this.layoutResult.primary)
-          view.setVisible(true)
+          this.applyViewLayout(this.activeId, view, true, this.layoutResult.primary)
           visible.add(this.activeId)
         }
       }
@@ -751,25 +813,33 @@ export class WorkspaceHost {
         const view = this.views.get(this.secondaryId)
         const state = this.states[this.secondaryId]
         if (view && state && !state.crashed && !state.error && this.layoutResult.secondary) {
-          view.setBounds(this.layoutResult.secondary)
-          view.setVisible(true)
+          this.applyViewLayout(this.secondaryId, view, true, this.layoutResult.secondary)
           visible.add(this.secondaryId)
         }
       }
     }
 
     for (const [id, view] of this.views) {
-      if (!visible.has(id)) view.setVisible(false)
+      if (!visible.has(id)) this.applyViewLayout(id, view, false)
     }
 
-    this.browser.setRect(this.layoutResult.primary)
-    this.browser.setActive(this.activeId === 'browser' && !this.overlayVisible)
+    this.browser.updateLayout(
+      this.layoutResult.primary,
+      this.activeId === 'browser' && !this.overlayVisible
+    )
 
     if (splitChanged) this.scheduleEmit()
   }
 
   private refreshMetrics(): void {
-    if (this.destroyed) return
+    if (
+      this.destroyed ||
+      this.options.window.isDestroyed() ||
+      this.options.window.isMinimized() ||
+      !this.options.window.isVisible()
+    ) {
+      return
+    }
     try {
       const metrics = app.getAppMetrics()
       const memoryByPid = new Map<number, number>()
@@ -788,9 +858,11 @@ export class WorkspaceHost {
           memoryBytes: memoryByPid.get(pid) ?? 0
         } as WorkspaceRuntimeState
       }
-      const browserMemory = this.browser
-        .pids()
-        .reduce((total, pid) => total + (memoryByPid.get(pid) ?? 0), 0)
+      const uniqueBrowserPids = new Set(this.browser.pids())
+      let browserMemory = 0
+      for (const pid of uniqueBrowserPids) {
+        browserMemory += memoryByPid.get(pid) ?? 0
+      }
       this.states.browser = { ...this.states.browser, memoryBytes: browserMemory } as WorkspaceRuntimeState
     } catch {
       /* metrics are best-effort */
@@ -802,6 +874,8 @@ export class WorkspaceHost {
     const view = this.views.get(id)
     if (!view) return
     this.views.delete(id)
+    this.viewVisible.delete(id)
+    this.viewBounds.delete(id)
     try {
       this.options.window.contentView.removeChildView(view)
     } catch {

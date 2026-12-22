@@ -1,6 +1,7 @@
 import { Notification } from 'electron'
 
 let enabled = true
+const activeNotifications = new Set<Notification>()
 
 /** Bound to the persisted preference during boot and on every settings change. */
 export function setNotificationsEnabled(value: boolean): void {
@@ -20,7 +21,16 @@ export function showNotification(title: string, body?: string, onClick?: () => v
   if (!enabled || !notificationsSupported()) return false
   try {
     const notification = new Notification({ title, body: body ?? '', silent: true })
-    if (onClick) notification.on('click', onClick)
+    activeNotifications.add(notification)
+    const release = (): void => {
+      activeNotifications.delete(notification)
+    }
+    notification.once('close', release)
+    notification.once('failed', release)
+    notification.once('click', () => {
+      release()
+      onClick?.()
+    })
     notification.show()
     return true
   } catch {

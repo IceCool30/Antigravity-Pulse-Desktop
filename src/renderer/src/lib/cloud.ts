@@ -1,8 +1,12 @@
+import { useEffect } from 'react'
+import { onAuthStateChanged } from 'firebase/auth'
 import {
   collection,
   deleteDoc,
   doc,
+  limit,
   onSnapshot,
+  query,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -19,7 +23,9 @@ import {
   type NormalizedPrompt,
   type NormalizedServerProfile
 } from '@shared/validation'
+import { useShell } from '../store/shell'
 import { errorMessage } from './api'
+import { ensureAuthPersistence, getFirebase } from './firebase'
 
 /* ── Document shapes (mirrors the Android app's Firestore schema) ──────────── */
 
@@ -48,6 +54,67 @@ export interface CopilotPromptDoc {
 
 export interface SnapshotMeta {
   fromCache: boolean
+}
+
+export type CloudConnectionState = 'connecting' | 'live' | 'cached' | 'offline'
+
+/**
+ * Combines per-collection listener states so a single offline error is never
+ * masked by another collection reporting live.
+ */
+export function mergeCloudConnections(
+  ...states: readonly CloudConnectionState[]
+): CloudConnectionState {
+  if (states.includes('offline')) return 'offline'
+  if (states.includes('connecting')) return 'connecting'
+  if (states.includes('cached')) return 'cached'
+  return 'live'
+}
+
+/**
+ * App-level Firebase Auth observer mounted in App.tsx so `cloudAccount` stays
+ * accurate across tab switches and Settings → Phone & Cloud.
+ */
+export function useCloudAuthObserver(): void {
+  const setCloudAuth = useShell((state) => state.setCloudAuth)
+
+  useEffect(() => {
+    const fb = getFirebase()
+    if (!fb) {
+      setCloudAuth(null, null)
+      return
+    }
+    let active = true
+    let unsubscribe: (() => void) | null = null
+    void ensureAuthPersistence().finally(() => {
+      if (!active) return
+      unsubscribe = onAuthStateChanged(
+        fb.auth,
+        (nextUser) => {
+          if (!active) return
+          setCloudAuth(
+            nextUser
+              ? {
+                  uid: nextUser.uid,
+                  email: nextUser.email,
+                  name: nextUser.displayName,
+                  picture: nextUser.photoURL
+                }
+              : null,
+            null
+          )
+        },
+        (error) => {
+          if (!active) return
+          setCloudAuth(null, cloudErrorMessage(error))
+        }
+      )
+    })
+    return () => {
+      active = false
+      unsubscribe?.()
+    }
+  }, [setCloudAuth])
 }
 
 /* ── Defensive field parsing ───────────────────────────────────────────────── */
@@ -121,7 +188,7 @@ export function subscribeProfiles(
   fail: (error: unknown) => void
 ): Unsubscribe {
   return onSnapshot(
-    collection(db, 'users', uid, 'serverProfiles'),
+    query(collection(db, 'users', uid, 'serverProfiles'), limit(100)),
     (snapshot) => {
       const docs: ServerProfileDoc[] = []
       for (const entry of snapshot.docs) {
@@ -142,7 +209,7 @@ export function subscribePrompts(
   fail: (error: unknown) => void
 ): Unsubscribe {
   return onSnapshot(
-    collection(db, 'users', uid, 'copilotPrompts'),
+    query(collection(db, 'users', uid, 'copilotPrompts'), limit(100)),
     (snapshot) => {
       const docs: CopilotPromptDoc[] = []
       for (const entry of snapshot.docs) {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft,
   ArrowRight,
@@ -16,22 +16,34 @@ import {
   X,
   ZoomOut
 } from 'lucide-react'
-import { BROWSER_CHROME_HEIGHT, TITLEBAR_HEIGHT } from '@shared/layout'
+import {
+  BROWSER_CHROME_HEIGHT,
+  RAIL_COLLAPSED_WIDTH,
+  RAIL_EXPANDED_WIDTH,
+  TITLEBAR_HEIGHT
+} from '@shared/layout'
 import type { BrowserTab } from '@shared/ipc'
 import { coerceAddressInput } from '@shared/validation'
 import { errorMessage, invoke } from '../lib/api'
-import { displayUrl } from '../lib/format'
+import { displayUrl, zoomPercent } from '../lib/format'
 import { useShell } from '../store/shell'
 import { FindBar } from './FindBar'
 import { Badge } from './ui/Badge'
+import { ConfirmDialog } from './ui/ConfirmDialog'
 import { IconButton } from './ui/IconButton'
 
-function BrowserMenu({ top }: { top: number }) {
-  const browser = useShell((state) => state.browser)
+function BrowserMenu({
+  top,
+  tabCount,
+  onRequestClearTabs
+}: {
+  top: number
+  tabCount: number
+  onRequestClearTabs: () => void
+}) {
   const setBrowserMenuOpen = useShell((state) => state.setBrowserMenuOpen)
   const pushToast = useShell((state) => state.pushToast)
   const menuRef = useRef<HTMLDivElement>(null)
-  const tabs = browser?.tabs ?? []
 
   useEffect(() => {
     menuRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
@@ -47,16 +59,6 @@ function BrowserMenu({ top }: { top: number }) {
     void action().catch((error: unknown) =>
       pushToast({ title: failure, body: errorMessage(error), kind: 'error' })
     )
-  }
-
-  const clearTabs = (): void => {
-    if (tabs.length === 0) return
-    if (!window.confirm(`Close all ${tabs.length} browser tabs?`)) return
-    run(async () => {
-      for (const tab of tabs) {
-        await invoke('browser:closeTab', { id: tab.id })
-      }
-    }, 'Could not clear tabs')
   }
 
   return (
@@ -75,7 +77,7 @@ function BrowserMenu({ top }: { top: number }) {
           onClick={() =>
             run(async () => {
               const zoom = await invoke('workspace:zoom', { id: 'browser', direction: 'reset' })
-              pushToast({ title: `Zoom reset (${zoom})`, kind: 'success' })
+              pushToast({ title: `Zoom reset (${zoomPercent(zoom)})`, kind: 'success' })
             }, 'Zoom reset failed')
           }
           className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs text-fg hover:bg-hover"
@@ -95,8 +97,8 @@ function BrowserMenu({ top }: { top: number }) {
         <button
           type="button"
           role="menuitem"
-          onClick={clearTabs}
-          disabled={tabs.length === 0}
+          onClick={onRequestClearTabs}
+          disabled={tabCount === 0}
           className="flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs text-error hover:bg-hover disabled:opacity-40"
         >
           <Trash2 size={14} aria-hidden />
@@ -107,7 +109,15 @@ function BrowserMenu({ top }: { top: number }) {
   )
 }
 
-function TabButton({ tab, active }: { tab: BrowserTab; active: boolean }) {
+function TabButton({
+  tab,
+  active,
+  onNavigateTab
+}: {
+  tab: BrowserTab
+  active: boolean
+  onNavigateTab: (direction: -1 | 1) => void
+}) {
   const pushToast = useShell((state) => state.pushToast)
   const close = (): void => {
     void invoke('browser:closeTab', { id: tab.id }).catch((error: unknown) =>
@@ -116,19 +126,7 @@ function TabButton({ tab, active }: { tab: BrowserTab; active: boolean }) {
   }
   return (
     <div
-      role="tab"
-      aria-selected={active}
-      tabIndex={0}
       title={displayUrl(tab.url)}
-      onClick={() => {
-        void invoke('browser:activateTab', { id: tab.id }).catch(() => undefined)
-      }}
-      onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault()
-          void invoke('browser:activateTab', { id: tab.id }).catch(() => undefined)
-        }
-      }}
       onAuxClick={(event) => {
         if (event.button === 1) {
           event.preventDefault()
@@ -138,27 +136,45 @@ function TabButton({ tab, active }: { tab: BrowserTab; active: boolean }) {
       onMouseDown={(event) => {
         if (event.button === 1) event.preventDefault()
       }}
-      className={`group flex h-8 min-w-[150px] max-w-[220px] flex-1 cursor-pointer items-center gap-1.5 rounded-t-[10px] border border-b-0 px-2.5 text-xs transition-colors duration-150 ${
+      className={`group flex h-8 min-w-[150px] max-w-[220px] flex-1 items-center gap-1 rounded-t-[10px] border border-b-0 pr-1.5 text-xs transition-colors duration-150 ${
         active
           ? 'border-line bg-surface text-fg'
           : 'border-transparent text-muted hover:bg-hover hover:text-fg'
       }`}
     >
-      {tab.loading ? (
-        <LoaderCircle size={13} className="shrink-0 animate-spin text-accent" aria-hidden />
-      ) : (
-        <Compass size={13} className="shrink-0 text-muted" aria-hidden />
-      )}
-      <span className="min-w-0 flex-1 truncate">{tab.title || 'New tab'}</span>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={active}
+        tabIndex={active ? 0 : -1}
+        data-tab-id={tab.id}
+        onClick={() => {
+          void invoke('browser:activateTab', { id: tab.id }).catch(() => undefined)
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'ArrowRight') {
+            event.preventDefault()
+            onNavigateTab(1)
+          } else if (event.key === 'ArrowLeft') {
+            event.preventDefault()
+            onNavigateTab(-1)
+          }
+        }}
+        className="flex h-full min-w-0 flex-1 items-center gap-1.5 rounded-tl-[10px] pl-2.5 text-left focus-visible:outline-offset-[-2px]"
+      >
+        {tab.loading ? (
+          <LoaderCircle size={13} className="shrink-0 animate-spin text-accent" aria-hidden />
+        ) : (
+          <Compass size={13} className="shrink-0 text-muted" aria-hidden />
+        )}
+        <span className="min-w-0 flex-1 truncate">{tab.title || 'New tab'}</span>
+      </button>
       <button
         type="button"
         aria-label={`Close tab ${tab.title || 'New tab'}`}
         title="Close tab"
-        onClick={(event) => {
-          event.stopPropagation()
-          close()
-        }}
-        className={`grid h-5 w-5 shrink-0 place-items-center rounded-md text-muted hover:bg-hover hover:text-fg ${
+        onClick={close}
+        className={`grid h-5 w-5 shrink-0 place-items-center rounded-md text-muted hover:bg-hover hover:text-fg focus-visible:opacity-100 ${
           active ? 'opacity-70' : 'opacity-0 group-hover:opacity-70'
         }`}
       >
@@ -168,10 +184,10 @@ function TabButton({ tab, active }: { tab: BrowserTab; active: boolean }) {
   )
 }
 
-export function BrowserChrome() {
-  const runtime = useShell((state) => state.runtime)
+export const BrowserChrome = memo(function BrowserChrome() {
+  const isBrowserActive = useShell((state) => state.runtime?.activeId === 'browser')
   const browser = useShell((state) => state.browser)
-  const settings = useShell((state) => state.settings)
+  const isolated = useShell((state) => state.settings.isolatedWorkspaces.includes('browser'))
   const zen = useShell((state) => state.zen)
   const railExpanded = useShell((state) => state.railExpanded)
   const addressFocusNonce = useShell((state) => state.addressFocusNonce)
@@ -180,15 +196,25 @@ export function BrowserChrome() {
   const requestFindFocus = useShell((state) => state.requestFindFocus)
   const pushToast = useShell((state) => state.pushToast)
   const [addressDraft, setAddressDraft] = useState<string | null>(null)
+  const [confirmClearTabs, setConfirmClearTabs] = useState(false)
   const addressRef = useRef<HTMLInputElement>(null)
+  const tablistRef = useRef<HTMLDivElement>(null)
+  const prevTabIdRef = useRef<string | null>(null)
 
   const tabs = browser?.tabs ?? []
   const activeTab = tabs.find((tab) => tab.id === browser?.activeId) ?? null
   const activeUrl = activeTab ? displayUrl(activeTab.url) : ''
-  const secure = activeTab?.url.startsWith('https:') === true
+  const navigableUrl = activeTab?.url ?? ''
+  const canOpenExternal = /^https?:\/\//i.test(navigableUrl)
+  const secure = navigableUrl.startsWith('https:')
 
   useEffect(() => {
-    setAddressDraft(null)
+    const nextTabId = activeTab?.id ?? null
+    const tabChanged = prevTabIdRef.current !== nextTabId
+    prevTabIdRef.current = nextTabId
+    if (tabChanged || document.activeElement !== addressRef.current) {
+      setAddressDraft(null)
+    }
   }, [activeTab?.id, activeTab?.url])
 
   useEffect(() => {
@@ -198,11 +224,10 @@ export function BrowserChrome() {
     }
   }, [addressFocusNonce])
 
-  if (runtime?.activeId !== 'browser') return null
+  if (!isBrowserActive) return null
 
   const top = zen ? 0 : TITLEBAR_HEIGHT
-  const left = zen ? 0 : railExpanded ? 220 : 56
-  const isolated = settings.isolatedWorkspaces.includes('browser')
+  const left = zen ? 0 : railExpanded ? RAIL_EXPANDED_WIDTH : RAIL_COLLAPSED_WIDTH
 
   const navigate = (): void => {
     const draft = addressDraft ?? activeUrl
@@ -224,6 +249,27 @@ export function BrowserChrome() {
     )
   }
 
+  const navigateTab = (direction: -1 | 1): void => {
+    if (tabs.length < 2) return
+    const currentIndex = tabs.findIndex((tab) => tab.id === browser?.activeId)
+    const start = currentIndex >= 0 ? currentIndex : 0
+    const nextTab = tabs[(start + direction + tabs.length) % tabs.length]
+    if (!nextTab) return
+    void invoke('browser:activateTab', { id: nextTab.id }).catch(() => undefined)
+    tablistRef.current?.querySelector<HTMLButtonElement>(`[data-tab-id="${nextTab.id}"]`)?.focus()
+  }
+
+  const clearAllTabs = async (): Promise<void> => {
+    setConfirmClearTabs(false)
+    try {
+      for (const tab of tabs) {
+        await invoke('browser:closeTab', { id: tab.id })
+      }
+    } catch (error) {
+      pushToast({ title: 'Could not clear tabs', body: errorMessage(error), kind: 'error' })
+    }
+  }
+
   return (
     <section
       aria-label="Pulse Browser chrome"
@@ -232,9 +278,19 @@ export function BrowserChrome() {
     >
       {/* Row 1 — tab strip (40px) */}
       <div className="flex h-10 items-end gap-1 px-2">
-        <div className="flex min-w-0 flex-1 items-end gap-1 overflow-x-auto" role="tablist" aria-label="Browser tabs">
+        <div
+          ref={tablistRef}
+          className="flex min-w-0 flex-1 items-end gap-1 overflow-x-auto"
+          role="tablist"
+          aria-label="Browser tabs"
+        >
           {tabs.map((tab) => (
-            <TabButton key={tab.id} tab={tab} active={tab.id === browser?.activeId} />
+            <TabButton
+              key={tab.id}
+              tab={tab}
+              active={tab.id === browser?.activeId}
+              onNavigateTab={navigateTab}
+            />
           ))}
         </div>
         <IconButton
@@ -337,9 +393,12 @@ export function BrowserChrome() {
         <IconButton
           label="Open in system browser"
           size="sm"
-          disabled={!activeTab}
+          disabled={!canOpenExternal}
           onClick={() =>
-            run(() => invoke('app:openExternal', { url: activeUrl }), 'Could not open system browser')
+            run(
+              () => invoke('app:openExternal', { url: navigableUrl }),
+              'Could not open system browser'
+            )
           }
         >
           <ExternalLink size={14} aria-hidden />
@@ -359,7 +418,27 @@ export function BrowserChrome() {
       {/* 1px accent hairline */}
       <span aria-hidden className="absolute inset-x-0 bottom-0 h-px bg-accent opacity-40" />
 
-      {browserMenuOpen ? <BrowserMenu top={top + BROWSER_CHROME_HEIGHT + 4} /> : null}
+      {browserMenuOpen ? (
+        <BrowserMenu
+          top={top + BROWSER_CHROME_HEIGHT + 4}
+          tabCount={tabs.length}
+          onRequestClearTabs={() => {
+            setBrowserMenuOpen(false)
+            if (tabs.length > 0) setConfirmClearTabs(true)
+          }}
+        />
+      ) : null}
+
+      {confirmClearTabs ? (
+        <ConfirmDialog
+          title={`Close all ${tabs.length} browser tabs?`}
+          body="Open pages will be closed and unsaved form input may be lost."
+          confirmLabel="Close all tabs"
+          danger
+          onCancel={() => setConfirmClearTabs(false)}
+          onConfirm={clearAllTabs}
+        />
+      ) : null}
     </section>
   )
-}
+})

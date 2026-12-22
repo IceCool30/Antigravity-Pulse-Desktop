@@ -15,14 +15,16 @@ import { WORKSPACES } from '@shared/workspaces'
 import {
   coerceAddressInput,
   isAllowedExternalUrl,
-  normalizePairingUrl,
+  isBlockedHostname,
   stripUrlSecrets
 } from '@shared/validation'
-import { authPopupOptions, bindAuthPopupWindow, isAuthPopupUrl } from './popups'
+import { authPopupOptions, bindAuthPopupWindow, canOpenAuthPopup, isAuthPopupUrl } from './popups'
 import { browserUserAgent, browserWebPreferences, partitionFor, workspaceSession } from './sessions'
 
 interface InternalTab extends BrowserTab {
   view: WebContentsView
+  lastVisible: boolean
+  lastBounds: Rect | null
 }
 
 export interface PulseBrowserOptions {
@@ -38,7 +40,24 @@ export interface PulseBrowserOptions {
 }
 
 const MAX_TABS = 20
-const DEFAULT_BROWSER_URL = WORKSPACES.find((workspace) => workspace.id === 'browser')?.url ?? 'https://www.google.com/'
+const DEFAULT_BROWSER_URL =
+  WORKSPACES.find((workspace) => workspace.id === 'browser')?.url ?? 'https://www.google.com/'
+
+function isSafeNavigationUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+    return !isBlockedHostname(parsed.hostname)
+  } catch {
+    return false
+  }
+}
+
+function sameRect(a: Rect | null, b: Rect | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height
+}
 
 export class PulseBrowser {
   private readonly tabs: InternalTab[] = []
@@ -46,6 +65,7 @@ export class PulseBrowser {
   private activeId: string | null = null
   private active = false
   private rect: Rect | null = null
+  private lastSnapshotVisible = false
   private persistTimer: NodeJS.Timeout | null = null
   private destroyed = false
 
@@ -54,23 +74,28 @@ export class PulseBrowser {
   }
 
   ensureTab(): void {
-    if (this.tabs.length === 0) {
-      const settings = this.options.getSettings()
-      const index = Math.min(settings.browserActiveIndex, Math.max(0, settings.browserTabs.length - 1))
-      const seed = settings.browserTabs[index]?.url ?? DEFAULT_BROWSER_URL
-      const tab = this.createTab(seed)
-      this.activeId = tab.id
-      this.applyVisibility()
-      this.emit()
+    if (this.tabs.length > 0) return
+    const settings = this.options.getSettings()
+    const seeds = settings.browserTabs.slice(0, MAX_TABS)
+    const urls = seeds.length > 0 ? seeds.map((entry) => entry.url) : [DEFAULT_BROWSER_URL]
+    for (const url of urls) {
+      this.createTab(coerceAddressInput(url) ?? DEFAULT_BROWSER_URL)
     }
+    const index = Math.min(
+      Math.max(0, settings.browserActiveIndex),
+      Math.max(0, this.tabs.length - 1)
+    )
+    this.activeId = this.tabs[index]?.id ?? this.tabs[0]?.id ?? null
+    this.applyVisibility()
+    this.emit()
   }
 
   newTab(url?: string): void {
     if (this.destroyed) return
     const normalized = url ? (coerceAddressInput(url) ?? DEFAULT_BROWSER_URL) : DEFAULT_BROWSER_URL
     if (this.tabs.length >= MAX_TABS) {
-      const oldest = this.tabs[0]
-      if (oldest) this.removeTab(oldest.id)
+      const victim = this.tabs.find((tab) => tab.id !== this.activeId) ?? this.tabs[0]
+      if (victim) this.removeTab(victim.id)
     }
     const tab = this.createTab(normalized)
     this.activeId = tab.id
@@ -110,7 +135,13 @@ export class PulseBrowser {
   navigate(raw: string): void {
     const normalized = coerceAddressInput(raw)
     const tab = this.activeTab()
-    if (!normalized || !tab || tab.view.webContents.isDestroyed()) return
+    if (!normalized || !tab) return
+    if (tab.crashed || tab.view.webContents.isDestroyed()) {
+      tab.url = stripUrlSecrets(normalized) || normalized
+      this.recreateTabView(tab, normalized)
+      return
+    }
+    tab.error = null
     void tab.view.webContents.loadURL(normalized, { userAgent: browserUserAgent() }).catch(() => {
       /* did-fail-load handles the UI state */
     })
@@ -129,9 +160,19 @@ export class PulseBrowser {
   }
 
   reload(): void {
-    const contents = this.activeTab()?.view.webContents
-    if (!contents || contents.isDestroyed()) return
-    contents.reload()
+    const tab = this.activeTab()
+    if (!tab) return
+    const wasCrashed = tab.crashed
+    tab.crashed = false
+    tab.error = null
+    if (wasCrashed || tab.view.webContents.isDestroyed()) {
+      this.recreateTabView(tab, tab.url || DEFAULT_BROWSER_URL)
+      return
+    }
+    tab.loading = true
+    tab.view.webContents.reload()
+    this.applyVisibility()
+    this.emit()
   }
 
   stop(): void {
@@ -158,6 +199,12 @@ export class PulseBrowser {
     this.options.onFindResult({ active: false, matches: 0, activeMatch: 0 })
   }
 
+  updateLayout(rect: Rect, active: boolean): void {
+    this.rect = rect
+    this.active = active
+    this.applyVisibility()
+  }
+
   setActive(active: boolean): void {
     this.active = active
     this.applyVisibility()
@@ -173,13 +220,13 @@ export class PulseBrowser {
   }
 
   pids(): number[] {
-    const output: number[] = []
+    const unique = new Set<number>()
     for (const tab of this.tabs) {
       if (tab.view.webContents.isDestroyed()) continue
       const pid = tab.view.webContents.getOSProcessId()
-      if (pid > 0) output.push(pid)
+      if (pid > 0) unique.add(pid)
     }
-    return output
+    return [...unique]
   }
 
   activeShareUrl(): string | null {
@@ -214,7 +261,7 @@ export class PulseBrowser {
     return this.tabs.find((tab) => tab.id === this.activeId) ?? null
   }
 
-  private createTab(url: string): InternalTab {
+  private buildView(): { view: WebContentsView; partition: string } {
     const settings = this.options.getSettings()
     const partition = partitionFor('browser', settings.isolatedWorkspaces)
     workspaceSession(partition)
@@ -223,11 +270,46 @@ export class PulseBrowser {
     })
     view.setBackgroundColor('#0B0E14')
     view.setVisible(false)
+    view.webContents.setZoomLevel(settings.zoom['browser'] ?? 0)
     this.options.window.contentView.addChildView(view)
+    return { view, partition }
+  }
 
+  private recreateTabView(tab: InternalTab, targetUrl: string): void {
+    try {
+      this.options.window.contentView.removeChildView(tab.view)
+    } catch {
+      /* view already detached */
+    }
+    try {
+      if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close()
+    } catch {
+      /* already destroyed */
+    }
+
+    const { view, partition } = this.buildView()
+    tab.view = view
+    tab.lastVisible = false
+    tab.lastBounds = null
+    tab.crashed = false
+    tab.error = null
+    tab.loading = true
+    this.bindTab(tab, partition)
+    const safeUrl = coerceAddressInput(targetUrl) ?? DEFAULT_BROWSER_URL
+    void view.webContents.loadURL(safeUrl, { userAgent: browserUserAgent() }).catch(() => {
+      /* surfaced through did-fail-load */
+    })
+    this.applyVisibility()
+    this.emit()
+  }
+
+  private createTab(url: string): InternalTab {
+    const { view, partition } = this.buildView()
     const tab: InternalTab = {
       id: `tab_${randomUUID()}`,
       view,
+      lastVisible: false,
+      lastBounds: null,
       title: 'New Tab',
       url: stripUrlSecrets(url) || DEFAULT_BROWSER_URL,
       loading: true,
@@ -249,16 +331,28 @@ export class PulseBrowser {
     const contents = tab.view.webContents
     this.options.bindShortcuts(contents)
 
+    contents.on('will-navigate', (event, targetUrl) => {
+      if (!isSafeNavigationUrl(targetUrl)) event.preventDefault()
+    })
+    contents.on('will-redirect', (event, targetUrl) => {
+      if (!isSafeNavigationUrl(targetUrl)) event.preventDefault()
+    })
+    contents.on('will-attach-webview', (event) => {
+      event.preventDefault()
+    })
+
     contents.setWindowOpenHandler(({ url }) => {
       if (isAuthPopupUrl(url)) {
+        if (!canOpenAuthPopup()) return { action: 'deny' }
         return {
           action: 'allow',
           overrideBrowserWindowOptions: authPopupOptions(partition, this.options.window)
         }
       }
       if (isAllowedExternalUrl(url)) {
+        const isMailto = url.trim().toLowerCase().startsWith('mailto:')
         const behavior = this.options.getSettings().externalLinkBehavior
-        if (behavior === 'pulse-browser') this.newTab(url)
+        if (!isMailto && behavior === 'pulse-browser') this.newTab(url)
         else void shell.openExternal(url)
       }
       return { action: 'deny' }
@@ -281,6 +375,7 @@ export class PulseBrowser {
     contents.on('did-stop-loading', () => {
       touch()
       tab.loading = false
+      this.applyVisibility()
       this.emit()
       this.persistSoon()
     })
@@ -295,6 +390,7 @@ export class PulseBrowser {
       tab.error = `${errorDescription} (${errorCode})`
       tab.loading = false
       tab.view.setVisible(false)
+      tab.lastVisible = false
       this.emit()
     })
     contents.on('render-process-gone', () => {
@@ -303,8 +399,12 @@ export class PulseBrowser {
       tab.error = 'The tab renderer stopped responding.'
       tab.loading = false
       tab.view.setVisible(false)
+      tab.lastVisible = false
       this.emit()
-      this.options.onCrash('Pulse Browser tab crashed', 'Only this tab was affected. Reload it from the browser fallback.')
+      this.options.onCrash(
+        'Pulse Browser tab crashed',
+        'Only this tab was affected. Reload it from the browser fallback.'
+      )
     })
     contents.on('found-in-page', (_event, result) => {
       if (typeof result.matches !== 'number') return
@@ -361,7 +461,7 @@ export class PulseBrowser {
           enabled: contents.navigationHistory.canGoForward(),
           click: () => contents.navigationHistory.goForward()
         },
-        { label: 'Reload', click: () => contents.reload() },
+        { label: 'Reload', click: () => this.reload() },
         { type: 'separator' },
         {
           label: 'Inspect element',
@@ -404,6 +504,7 @@ export class PulseBrowser {
 
   private applyVisibility(): void {
     const active = this.activeTab()
+    const nextSnapshotVisible = this.active && Boolean(this.rect)
     for (const tab of this.tabs) {
       const visible =
         this.active &&
@@ -413,10 +514,19 @@ export class PulseBrowser {
         !tab.error &&
         (this.rect?.width ?? 0) > 0 &&
         (this.rect?.height ?? 0) > 0
-      tab.view.setVisible(visible)
-      if (visible && this.rect) tab.view.setBounds(this.rect)
+      if (visible && this.rect && !sameRect(tab.lastBounds, this.rect)) {
+        tab.view.setBounds(this.rect)
+        tab.lastBounds = { ...this.rect }
+      }
+      if (visible !== tab.lastVisible) {
+        tab.view.setVisible(visible)
+        tab.lastVisible = visible
+      }
     }
-    this.emit()
+    if (nextSnapshotVisible !== this.lastSnapshotVisible) {
+      this.lastSnapshotVisible = nextSnapshotVisible
+      this.emit()
+    }
   }
 
   private emit(): void {

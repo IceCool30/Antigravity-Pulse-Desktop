@@ -28,18 +28,22 @@ export function useDialogBehavior(
     const container = ref.current
     if (!container) return
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    const initial = visibleFocusables(container)[0]
-    if (initial) {
-      initial.focus()
-    } else {
-      container.focus()
+    // Respect autoFocus inputs already focused inside the modal before moving focus.
+    if (!container.contains(document.activeElement)) {
+      const initial = visibleFocusables(container)[0]
+      if (initial) {
+        initial.focus()
+      } else {
+        container.focus()
+      }
     }
     const onKeyDown = (event: KeyboardEvent): void => {
+      // Nested dialogs: only the topmost one should handle Esc and Tab trapping.
+      const dialogs = document.querySelectorAll('[aria-modal="true"]')
+      const topmost = dialogs[dialogs.length - 1]
+      if (topmost && topmost !== container) return
+
       if (event.key === 'Escape') {
-        // Nested dialogs: only the topmost one should react to Esc.
-        const dialogs = document.querySelectorAll('[aria-modal="true"]')
-        const topmost = dialogs[dialogs.length - 1]
-        if (topmost && topmost !== container) return
         event.stopPropagation()
         closeRef.current()
         return

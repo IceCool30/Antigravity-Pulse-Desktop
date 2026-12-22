@@ -4,7 +4,7 @@ import { FONT_FAMILIES, FONT_SIZES, THEME_PRESETS, normalizeHex } from '@shared/
 import { resolveWorkspaceFont, type Settings } from '@shared/settings'
 import { normalizeAccentOverride } from '@shared/validation'
 import { useShell } from '../../store/shell'
-import { Field, TextInput } from '../ui/Field'
+import { TextInput } from '../ui/Field'
 import { Segmented } from '../ui/Segmented'
 import { Select } from '../ui/Select'
 import { Toggle } from '../ui/Toggle'

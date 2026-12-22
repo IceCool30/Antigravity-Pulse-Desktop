@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   clampProgress,
+  compareSemver,
   friendlyUpdateError,
   isNewerVersion,
   mapUpdaterEvent,
@@ -31,6 +32,17 @@ describe('version comparison', () => {
     expect(isNewerVersion('1.0.1', '1.0.2')).toBe(false)
     expect(isNewerVersion('1.0', '1.0.0')).toBe(false)
     expect(isNewerVersion('0.9.9', '1.0.0')).toBe(false)
+  })
+
+  it('handles SemVer pre-release precedence correctly', () => {
+    expect(compareSemver('1.0.5-beta.1', '1.0.5')).toBe(-1)
+    expect(isNewerVersion('1.0.5-beta.1', '1.0.5')).toBe(false)
+    expect(isNewerVersion('1.0.5', '1.0.5-beta.1')).toBe(true)
+    expect(isNewerVersion('1.0.5-beta.2', '1.0.5-beta.1')).toBe(true)
+    expect(isNewerVersion('1.0.5-beta.10', '1.0.5-beta.2')).toBe(true)
+    expect(isNewerVersion('1.0.5-rc.1', '1.0.5-beta.9')).toBe(true)
+    expect(isNewerVersion('1.0.5-beta.1', '1.0.5-beta')).toBe(true)
+    expect(compareSemver('1.0.5-beta.1+build.42', '1.0.5-beta.1')).toBe(0)
   })
 })
 

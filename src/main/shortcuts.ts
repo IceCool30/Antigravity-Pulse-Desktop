@@ -37,6 +37,10 @@ function action(
   return { label, accelerator, click: () => click() }
 }
 
+function toCommandOrControl(shortcut: string): string {
+  return shortcut.replace(/^Ctrl\+/i, 'CommandOrControl+')
+}
+
 /**
  * Builds the application menu whose accelerators are authoritative for the
  * whole app. The menu bar itself stays hidden on frameless windows; Electron
@@ -56,7 +60,7 @@ export function installApplicationMenu(options: ShortcutOptions): void {
         { label: 'Hide Others', role: 'hideOthers' },
         { label: 'Unhide', role: 'unhide' },
         { type: 'separator' },
-        { label: 'Quit Antigravity Pulse', click: () => options.quit() }
+        { label: 'Quit Antigravity Pulse', role: 'quit' }
       ]
     })
     template.push({
@@ -77,13 +81,13 @@ export function installApplicationMenu(options: ShortcutOptions): void {
     label: 'Workspace',
     submenu: [
       ...WORKSPACES.map((workspace, index) =>
-        action(workspace.name, `Ctrl+${index + 1}`, () => options.activate(workspace.id))
+        action(workspace.name, `CommandOrControl+${index + 1}`, () => options.activate(workspace.id))
       ),
       { type: 'separator' },
-      action('Command palette', 'Ctrl+K', () => options.shellAction('palette')),
-      action('Toggle zen', 'Ctrl+\\', () => options.shellAction('zen')),
+      action('Command palette', 'CommandOrControl+K', () => options.shellAction('palette')),
+      action('Toggle zen', 'CommandOrControl+\\', () => options.shellAction('zen')),
       action('Toggle zen (F11)', 'F11', () => options.shellAction('zen')),
-      action('Close split', 'Ctrl+Shift+W', () => options.clearSplit())
+      action('Close split', 'CommandOrControl+Shift+W', () => options.clearSplit())
     ]
   })
 
@@ -92,35 +96,34 @@ export function installApplicationMenu(options: ShortcutOptions): void {
     submenu: [
       ...FAST_ACTION_IDS.map((id) => {
         const shortcut = WORKSPACE_ACTIONS[id]
-        return action(shortcut.label, shortcut.shortcut, () => options.workspaceAction(id))
+        return action(shortcut.label, toCommandOrControl(shortcut.shortcut), () =>
+          options.workspaceAction(id)
+        )
       }),
       { type: 'separator' },
-      action('New Pulse Browser tab', 'Ctrl+T', () => options.newTab()),
-      action('Close browser tab', 'Ctrl+W', () => options.closeTab()),
-      action('Find in page', 'Ctrl+F', () => options.shellAction('find')),
-      action('Focus address bar', 'Ctrl+L', () => options.shellAction('address'))
+      action('New Pulse Browser tab', 'CommandOrControl+T', () => options.newTab()),
+      action('Close browser tab', 'CommandOrControl+W', () => options.closeTab()),
+      action('Focus address bar', 'CommandOrControl+L', () => options.shellAction('address'))
     ]
   })
 
   template.push({
     label: 'View',
     submenu: [
-      action('Settings', 'Ctrl+,', () => options.shellAction('settings')),
-      action('Phone Companion', 'Ctrl+Shift+P', () => options.shellAction('phone')),
+      action('Settings', 'CommandOrControl+,', () => options.shellAction('settings')),
+      action('Phone Companion', 'CommandOrControl+Shift+P', () => options.shellAction('phone')),
       { type: 'separator' },
-      action('Reload workspace', 'Ctrl+R', () => options.reload()),
+      action('Reload workspace', 'CommandOrControl+R', () => options.reload()),
       action('Reload workspace (F5)', 'F5', () => options.reload()),
       action('Back', 'Alt+Left', () => options.back()),
       action('Forward', 'Alt+Right', () => options.forward()),
       { type: 'separator' },
-      action('Zoom in', 'Ctrl++', () => options.zoom('in')),
-      action('Zoom in (=)', 'Ctrl+Equal', () => options.zoom('in')),
-      action('Zoom in (numpad)', 'Ctrl+Add', () => options.zoom('in')),
-      action('Zoom out', 'Ctrl+-', () => options.zoom('out')),
-      action('Zoom out (-)', 'Ctrl+Minus', () => options.zoom('out')),
-      action('Zoom reset', 'Ctrl+0', () => options.zoom('reset')),
+      action('Zoom in', 'CommandOrControl+=', () => options.zoom('in')),
+      action('Zoom in (numpad)', 'CommandOrControl+numadd', () => options.zoom('in')),
+      action('Zoom out', 'CommandOrControl+-', () => options.zoom('out')),
+      action('Zoom reset', 'CommandOrControl+0', () => options.zoom('reset')),
       { type: 'separator' },
-      action('Developer tools', 'Ctrl+Shift+I', () => options.devtools())
+      action('Developer tools', 'CommandOrControl+Shift+I', () => options.devtools())
     ]
   })
 
@@ -138,15 +141,24 @@ export function installApplicationMenu(options: ShortcutOptions): void {
 }
 
 /**
- * Minimal per-webContents guard. Menu accelerators remain authoritative; this
- * only stops a web page from using Ctrl/Cmd+W to close the host window while a
- * workspace other than Pulse Browser is active.
+ * Per-webContents shortcut guard:
+ * - Stops a web page from using Ctrl/Cmd+W to close the host window outside Pulse Browser.
+ * - Routes Ctrl/Cmd+F to Pulse Browser's find bar ONLY when Pulse Browser is active,
+ *   so other web workspaces keep their native/in-page search (e.g. GitHub, editors).
  */
 export function bindShortcuts(contents: WebContents, options: ShortcutOptions): void {
   contents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return
     if (!input.control && !input.meta) return
     if (input.shift || input.alt) return
-    if (input.key.toLowerCase() !== 'w') return
-    if (!options.isBrowserActive()) event.preventDefault()
+    const key = input.key.toLowerCase()
+    if (key === 'w') {
+      if (!options.isBrowserActive()) event.preventDefault()
+      return
+    }
+    if (key === 'f' && options.isBrowserActive()) {
+      event.preventDefault()
+      options.shellAction('find')
+    }
   })
 }

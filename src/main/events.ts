@@ -32,7 +32,11 @@ export function toast(
   body?: string,
   kind: 'info' | 'success' | 'error' = 'info'
 ): void {
+  // DOM toasts sit above the shell but below native workspace views; never emit
+  // to both stacks at once so opening an overlay does not replay the same toast.
+  if (nativeViewActive && !overlayVisible) {
+    showNativeToast({ title, body, kind }, target)
+    return
+  }
   publish({ type: 'toast', payload: { title, body, kind } })
-  // DOM toasts sit above the shell but below native workspace views.
-  if (nativeViewActive && !overlayVisible) showNativeToast({ title, body, kind })
 }

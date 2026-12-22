@@ -18,13 +18,15 @@ export class PulseTray {
   private readonly tray: Tray
   private readonly options: TrayOptions
   private signature = ''
+  private lastTooltip = ''
 
   constructor(options: TrayOptions) {
     this.options = options
     const image = nativeImage.createFromPath(options.iconPath)
     const sized = image.isEmpty() ? image : image.resize({ width: 16, height: 16, quality: 'best' })
     this.tray = new Tray(sized)
-    this.tray.setToolTip('Antigravity Pulse')
+    this.lastTooltip = 'Antigravity Pulse'
+    this.tray.setToolTip(this.lastTooltip)
     this.tray.on('click', () => this.options.toggleWindow())
     this.tray.on('double-click', () => this.options.showWindow())
     this.update(
@@ -61,7 +63,11 @@ export class PulseTray {
       ? (WORKSPACES.find((workspace) => workspace.id === runtime.activeId)?.name ?? 'Home')
       : 'Home'
     const bridgeLabel = bridge.running ? 'Phone bridge ready' : 'Phone bridge off'
-    this.tray.setToolTip(`Antigravity Pulse — ${activeName}\n${runtime.pinnedCount} pinned • ${bridgeLabel}`)
+    const tooltip = `Antigravity Pulse — ${activeName}\n${runtime.pinnedCount} pinned • ${bridgeLabel}`
+    if (tooltip !== this.lastTooltip) {
+      this.lastTooltip = tooltip
+      this.tray.setToolTip(tooltip)
+    }
 
     const nextSignature = [
       runtime.activeId ?? 'home',

@@ -69,7 +69,7 @@ export function FindBar() {
     <div
       role="search"
       aria-label="Find in page"
-      className="glass anim-scale-in absolute right-2 top-[42px] z-30 flex h-[28px] w-[280px] items-center gap-1 rounded-[10px] px-2"
+      className="glass anim-scale-in absolute right-2 top-0.5 z-30 flex h-[28px] w-[280px] items-center gap-1 rounded-[10px] px-2"
     >
       <Search size={12} className="shrink-0 text-muted" aria-hidden />
       <input

@@ -6,7 +6,7 @@ export function BrowserSection() {
   const settings = useShell((state) => state.settings)
   const browser = useShell((state) => state.browser)
   const patchSettings = useShell((state) => state.patchSettings)
-  const tabCount = browser?.tabs.length ?? settings.browserTabs.length
+  const tabCount = browser?.tabs.length || settings.browserTabs.length
 
   return (
     <div className="flex flex-col gap-2">

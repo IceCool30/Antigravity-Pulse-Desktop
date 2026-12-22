@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   coerceAddressInput,
+  isBlockedHostname,
   isSafeId,
   normalizeHttpUrl,
   normalizePairingUrl,
@@ -140,6 +141,15 @@ describe('cloud-safe endpoint URLs', () => {
       'http://169.254.169.254/latest/meta-data',
       'http://metadata.google.internal/',
       'http://0.0.0.0/',
+      'http://[::ffff:169.254.169.254]/latest/meta-data',
+      'http://[::ffff:a9fe:a9fe]/latest/meta-data',
+      'http://[::ffff:0.0.0.0]/',
+      'http://[::ffff:0:0]/',
+      'http://[fe80::1]/',
+      'http://[febf::1]/',
+      'http://[fd00:ec2::254]/latest/meta-data',
+      'http://[0:0:0:0:0:0:0:0]/',
+      'http://[0::0]/',
       'javascript:alert(1)',
       'https://example.com/a b',
       'https://example.com/<script>',
@@ -148,16 +158,30 @@ describe('cloud-safe endpoint URLs', () => {
     for (const raw of rejected) {
       expect(normalizeHttpUrl(raw).ok, raw).toBe(false)
     }
+    expect(isBlockedHostname('::ffff:169.254.169.254')).toBe(true)
+    expect(isBlockedHostname('::ffff:a9fe:a9fe')).toBe(true)
+    expect(isBlockedHostname('::ffff:0.0.0.0')).toBe(true)
+    expect(isBlockedHostname('::ffff:0:1')).toBe(true)
+    expect(isBlockedHostname('fe80::1')).toBe(true)
+    expect(isBlockedHostname('febf::dead:beef')).toBe(true)
+    expect(isBlockedHostname('fd00:ec2::254')).toBe(true)
+    expect(isBlockedHostname('0:0:0:0:0:0:0:0')).toBe(true)
+    expect(isBlockedHostname('0::0')).toBe(true)
+    expect(isBlockedHostname('192.168.1.24')).toBe(false)
+    expect(isBlockedHostname('example.com')).toBe(false)
   })
 })
 
 describe('URL secret stripping', () => {
-  it('drops fragments and sensitive query keys but keeps benign data', () => {
+  it('drops basic-auth credentials, fragments, and sensitive query keys but keeps benign data', () => {
     const stripped = stripUrlSecrets(
-      'https://app.t3.codes/session?id=42&token=SECRET&model=gemini#token=ANOTHER'
+      'https://user:superpass@app.t3.codes/session?id=42&token=SECRET&model=gemini#token=ANOTHER'
     )
     expect(stripped).toContain('id=42')
     expect(stripped).toContain('model=gemini')
+    expect(stripped).not.toContain('user')
+    expect(stripped).not.toContain('superpass')
+    expect(stripped).not.toContain('@')
     expect(stripped).not.toContain('SECRET')
     expect(stripped).not.toContain('ANOTHER')
     expect(stripped).not.toContain('#')

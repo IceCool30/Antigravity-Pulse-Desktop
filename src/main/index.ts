@@ -8,6 +8,7 @@ import {
 } from 'electron'
 import { hostname } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type {
   BootstrapInfo,
   BridgeStatus,
@@ -20,7 +21,13 @@ import { isAllowedExternalUrl, normalizePairingUrl } from '@shared/validation'
 import { WORKSPACE_ACTIONS, type WorkspaceId } from '@shared/workspaces'
 import { createAppUpdater, type AppUpdaterHandle } from './app-updater'
 import { PhoneBridge } from './bridge'
-import { setEventTarget, setNativeViewActive, publish, toast } from './events'
+import {
+  setEventTarget,
+  setNativeViewActive,
+  setOverlayVisibleForEvents,
+  publish,
+  toast
+} from './events'
 import { GoogleAuthBroker } from './google-auth'
 import { installIpcRouter } from './ipc-router'
 import { setNotificationsEnabled, showNotification } from './notifications'
@@ -30,6 +37,7 @@ import { browserUserAgent } from './sessions'
 import {
   destroyZenDock,
   flushZenDock,
+  getZenDockWebContents,
   installZenDock,
   setZenDockActive,
   setZenDockOverlayVisible,
@@ -58,6 +66,7 @@ let tray: PulseTray | null = null
 let updater: AppUpdaterHandle | null = null
 let quitting = false
 let cleanupDone = false
+let preFlushed = false
 let shellReady = false
 let shellReloaded = false
 let trayNoticeShown = false
@@ -75,6 +84,42 @@ let shareInfo: { id: WorkspaceId | null; title: string; url: string | null } = {
 
 function log(phase: string): void {
   console.info(`[pulse] ${phase}`)
+}
+
+function buildShellCsp(devMode: boolean): string {
+  if (devMode) {
+    return (
+      "default-src 'self' http://localhost:*; " +
+      "script-src 'self' 'unsafe-inline' http://localhost:*; " +
+      "style-src 'self' 'unsafe-inline' http://localhost:*; " +
+      "img-src 'self' data: http://localhost:* https://*.googleusercontent.com; " +
+      "font-src 'self' data: http://localhost:*; " +
+      "connect-src 'self' http://localhost:* ws://localhost:* https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.github.com; " +
+      "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    )
+  }
+  return (
+    "default-src 'self'; " +
+    "script-src 'self'; " +
+    "style-src 'self' 'unsafe-inline'; " +
+    "img-src 'self' data: https://*.googleusercontent.com; " +
+    "font-src 'self' data:; " +
+    "connect-src 'self' https://*.googleapis.com https://*.firebaseio.com wss://*.firebaseio.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://firestore.googleapis.com https://api.github.com; " +
+    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+  )
+}
+
+function isAllowedShellNavigation(targetUrl: string, devUrl: string | undefined, indexPath: string): boolean {
+  try {
+    const parsed = new URL(targetUrl)
+    if (devUrl) {
+      return parsed.origin === new URL(devUrl).origin
+    }
+    const expected = pathToFileURL(indexPath)
+    return parsed.protocol === 'file:' && parsed.pathname === expected.pathname
+  } catch {
+    return false
+  }
 }
 
 function emptyRuntime(): RuntimeSnapshot {
@@ -188,7 +233,8 @@ function handleWorkspaceAction(id: WorkspaceId): void {
 
 function handleExternalLink(url: string): void {
   if (!isAllowedExternalUrl(url)) return
-  if (settingsStore.get().externalLinkBehavior === 'pulse-browser') {
+  const isMailto = url.trim().toLowerCase().startsWith('mailto:')
+  if (!isMailto && settingsStore.get().externalLinkBehavior === 'pulse-browser') {
     showWindow()
     host?.activate('browser')
     host?.newBrowserTab(url)
@@ -251,8 +297,26 @@ function buildBootstrap(): BootstrapInfo {
     update: updater?.getStatus() ?? updateStatus,
     paths: { userData: app.getPath('userData'), downloads: app.getPath('downloads') },
     googleConfigured: auth?.isConfigured() ?? false,
+    vaultEncrypted: settingsStore.isVaultEncrypted(),
     hostName: hostname(),
     maximized: mainWindow?.isMaximized() ?? false
+  }
+}
+
+async function flushAndCleanupForExit(): Promise<void> {
+  if (updateTimer) clearInterval(updateTimer)
+  updateTimer = null
+  auth?.cancel('Application is quitting.')
+  try {
+    await settingsStore.flush()
+    await bridge?.stop()
+    await flushZenDock()
+  } finally {
+    destroyZenDock()
+    host?.destroy()
+    tray?.destroy()
+    destroyNativeToast()
+    setEventTarget(null)
   }
 }
 
@@ -272,6 +336,9 @@ async function bootstrap(): Promise<void> {
   await settingsStore.load()
   setNotificationsEnabled(settingsStore.get().notificationsEnabled)
   auth = new GoogleAuthBroker()
+
+  const devUrl = process.env['ELECTRON_RENDERER_URL']
+  const rendererIndexPath = join(__dirname, '../renderer/index.html')
 
   log('boot: window')
   mainWindow = new BrowserWindow({
@@ -297,10 +364,34 @@ async function bootstrap(): Promise<void> {
   mainWindow.setMenuBarVisibility(false)
   setEventTarget(mainWindow)
 
+  const shellCsp = buildShellCsp(Boolean(devUrl))
+  const shellWebContentsId = mainWindow.webContents.id
+  mainWindow.webContents.session.webRequest.onHeadersReceived((details, callback) => {
+    if (details.webContentsId !== shellWebContentsId) {
+      callback({ responseHeaders: details.responseHeaders })
+      return
+    }
+    const headers: Record<string, string[]> = {}
+    for (const [key, value] of Object.entries(details.responseHeaders ?? {})) {
+      if (key.toLowerCase() !== 'content-security-policy') {
+        headers[key] = value
+      }
+    }
+    headers['Content-Security-Policy'] = [shellCsp]
+    callback({ responseHeaders: headers })
+  })
+
   log('boot: updater')
   updater = createAppUpdater({
     currentVersion: app.getVersion(),
-    publish: onUpdaterEvent
+    isPackaged: app.isPackaged,
+    publish: onUpdaterEvent,
+    onBeforeInstall: async () => {
+      quitting = true
+      await flushAndCleanupForExit()
+      preFlushed = true
+      cleanupDone = true
+    }
   })
 
   const shellSession = session.defaultSession
@@ -358,14 +449,14 @@ async function bootstrap(): Promise<void> {
     return { action: 'deny' }
   })
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (!shellReady || url === mainWindow?.webContents.getURL()) return
-    const devUrl = process.env['ELECTRON_RENDERER_URL']
-    if (devUrl && url.startsWith(devUrl)) return
+    if (isAllowedShellNavigation(url, devUrl, rendererIndexPath)) return
     event.preventDefault()
   })
   mainWindow.webContents.on('will-attach-webview', (event) => event.preventDefault())
   mainWindow.webContents.on('render-process-gone', (_event, details) => {
     console.warn('[pulse] shell renderer stopped', details.reason)
+    setOverlayVisibleForEvents(false)
+    host?.setOverlayVisible(false)
     if (shellReloaded || quitting) return
     shellReloaded = true
     setTimeout(() => {
@@ -459,7 +550,12 @@ async function bootstrap(): Promise<void> {
     },
     toggleBridge: () => {
       if (!bridge) return
-      void (bridge.status().running ? bridge.stop() : bridge.start())
+      const nextEnabled = !bridge.status().running
+      void settingsStore.update({ bridgeEnabled: nextEnabled }).then(async (next) => {
+        publish({ type: 'settings', payload: next })
+        if (next.bridgeEnabled) await bridge?.start(next.bridgePort)
+        else await bridge?.stop()
+      })
     },
     checkUpdates: () => {
       void runUpdateCheck(true)
@@ -472,6 +568,7 @@ async function bootstrap(): Promise<void> {
     host,
     auth,
     getWindow: () => mainWindow,
+    getZenDockWebContents,
     getBootstrap: buildBootstrap,
     checkUpdates: () => runUpdateCheck(true),
     downloadUpdate: () => {
@@ -484,7 +581,8 @@ async function bootstrap(): Promise<void> {
 
   void installZenDock({
     getMainWindow: () => mainWindow,
-    userDataPath: app.getPath('userData')
+    userDataPath: app.getPath('userData'),
+    isQuitting: () => quitting
   })
 
   mainWindow.on('maximize', publishWindowState)
@@ -515,24 +613,15 @@ async function bootstrap(): Promise<void> {
   })
   app.on('before-quit', (event) => {
     quitting = true
-    if (cleanupDone) return
+    if (cleanupDone || preFlushed) return
     // Block until settings are flushed and the bridge is closed, otherwise the
     // process can exit before the debounced writes land.
     event.preventDefault()
-    if (updateTimer) clearInterval(updateTimer)
-    updateTimer = null
     void (async () => {
       try {
-        await settingsStore.flush()
-        await bridge?.stop()
-        await flushZenDock()
+        await flushAndCleanupForExit()
       } finally {
-        destroyZenDock()
-        host?.destroy()
-        tray?.destroy()
         updater?.dispose()
-        destroyNativeToast()
-        setEventTarget(null)
         cleanupDone = true
         app.quit()
       }
@@ -555,9 +644,8 @@ async function bootstrap(): Promise<void> {
     pendingDeepLink = null
   })
 
-  const devUrl = process.env['ELECTRON_RENDERER_URL']
   if (devUrl) void mainWindow.loadURL(devUrl)
-  else void mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
+  else void mainWindow.loadFile(rendererIndexPath)
 
   if (settingsStore.get().bridgeEnabled) void bridge.start()
   scheduleUpdates()
@@ -565,10 +653,11 @@ async function bootstrap(): Promise<void> {
   log('boot: ready')
 }
 
-// macOS can deliver a protocol URL before app.whenReady(); queue it for boot.
+// macOS can deliver a protocol URL before app.whenReady() or while running.
 app.on('open-url', (event, url) => {
   event.preventDefault()
-  pendingDeepLink = url
+  if (shellReady) handleDeepLink(url)
+  else pendingDeepLink = url
 })
 
 void app.whenReady().then(bootstrap).catch((error: unknown) => {

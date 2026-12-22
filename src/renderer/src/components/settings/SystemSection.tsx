@@ -169,7 +169,7 @@ export function SystemSection() {
                 disabled={busy}
                 onClick={() => void checkNow()}
               >
-                Check now
+                {update.state === 'error' ? 'Retry' : 'Check now'}
               </Button>
               {update.state === 'available' ? (
                 <Button
@@ -193,17 +193,6 @@ export function SystemSection() {
                   onClick={() => void installNow()}
                 >
                   Install &amp; restart
-                </Button>
-              ) : null}
-              {update.state === 'error' ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  icon={<RefreshCw size={12} aria-hidden />}
-                  disabled={busy}
-                  onClick={() => void checkNow()}
-                >
-                  Retry
                 </Button>
               ) : null}
             </span>

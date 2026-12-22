@@ -1,11 +1,11 @@
-import { useEffect, useRef } from 'react'
+import { memo, useEffect, useRef } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import {
   ArrowLeft,
   ArrowRight,
   Columns2,
   Copy,
   Maximize2,
-  Minimize2,
   Minus,
   MonitorSmartphone,
   Search,
@@ -13,11 +13,17 @@ import {
   Square,
   X
 } from 'lucide-react'
-import { MIN_PANE_WIDTH, SPLIT_GAP, TITLEBAR_HEIGHT } from '@shared/layout'
+import {
+  MIN_PANE_WIDTH,
+  RAIL_COLLAPSED_WIDTH,
+  RAIL_EXPANDED_WIDTH,
+  SPLIT_GAP,
+  TITLEBAR_HEIGHT
+} from '@shared/layout'
 import { WORKSPACES, getWorkspace, type WorkspaceId } from '@shared/workspaces'
 import { errorMessage, invoke } from '../lib/api'
 import { displayUrl, formatBytes, hostFromUrl } from '../lib/format'
-import { useWindowSize } from '../lib/useWindowSize'
+import { useIsWideEnough } from '../lib/useWindowSize'
 import { useShell } from '../store/shell'
 import { OrbitMark, WorkspaceGlyph } from './BrandIcons'
 import { IconButton } from './ui/IconButton'
@@ -26,13 +32,33 @@ import { Meter } from './ui/Meter'
 
 const MEMORY_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
 
-function SplitMenu({ anchorRight }: { anchorRight: number }) {
-  const runtime = useShell((state) => state.runtime)
+const TitleBarMemory = memo(function TitleBarMemory() {
+  const appMemoryBytes = useShell((state) => state.runtime?.appMemoryBytes ?? 0)
+  return (
+    <span
+      className="mr-1 hidden items-center gap-2 rounded-lg px-2 py-1 md:inline-flex"
+      title={`App memory: ${formatBytes(appMemoryBytes)} of 2 GB budget`}
+    >
+      <span className="font-mono text-2xs text-muted">{formatBytes(appMemoryBytes)}</span>
+      <Meter
+        value={appMemoryBytes / MEMORY_BUDGET_BYTES}
+        className="w-10"
+        label="App memory against 2 GB budget"
+      />
+    </span>
+  )
+})
+
+function SplitMenu() {
+  const { activeId, split } = useShell(
+    useShallow((state) => ({
+      activeId: state.runtime?.activeId ?? null,
+      split: state.runtime?.split === true
+    }))
+  )
   const setSplitMenuOpen = useShell((state) => state.setSplitMenuOpen)
   const pushToast = useShell((state) => state.pushToast)
   const menuRef = useRef<HTMLDivElement>(null)
-  const activeId = runtime?.activeId ?? null
-  const split = runtime?.split === true
 
   useEffect(() => {
     const first = menuRef.current?.querySelector<HTMLButtonElement>('button')
@@ -73,8 +99,7 @@ function SplitMenu({ anchorRight }: { anchorRight: number }) {
         ref={menuRef}
         role="menu"
         aria-label="Split workspace"
-        className="titlebar-no-drag glass anim-scale-in fixed top-[40px] z-50 w-[240px] rounded-xl p-1.5"
-        style={{ right: anchorRight }}
+        className="titlebar-no-drag glass anim-scale-in absolute right-0 top-[calc(100%+4px)] z-50 w-[240px] rounded-xl p-1.5"
       >
         {split ? (
           <button
@@ -108,10 +133,24 @@ function SplitMenu({ anchorRight }: { anchorRight: number }) {
   )
 }
 
-export function TitleBar() {
+export const TitleBar = memo(function TitleBar() {
   const zen = useShell((state) => state.zen)
-  const runtime = useShell((state) => state.runtime)
-  const bridge = useShell((state) => state.bridge)
+  const { activeId, secondaryId, splitActive, activeUrl, canGoBack, canGoForward } = useShell(
+    useShallow((state) => {
+      const rt = state.runtime
+      const id = rt?.activeId ?? null
+      const activeState = id && rt ? rt.states[id] : undefined
+      return {
+        activeId: id,
+        secondaryId: rt?.secondaryId ?? null,
+        splitActive: rt?.split === true,
+        activeUrl: activeState?.url ?? '',
+        canGoBack: activeState?.canGoBack === true,
+        canGoForward: activeState?.canGoForward === true
+      }
+    })
+  )
+  const bridgeRunning = useShell((state) => state.bridge?.running === true)
   const maximized = useShell((state) => state.windowMaximized)
   const railExpanded = useShell((state) => state.railExpanded)
   const splitMenuOpen = useShell((state) => state.splitMenuOpen)
@@ -121,27 +160,20 @@ export function TitleBar() {
   const togglePhone = useShell((state) => state.togglePhone)
   const openSettings = useShell((state) => state.openSettings)
   const pushToast = useShell((state) => state.pushToast)
-  const { width } = useWindowSize()
+
+  const railWidth = railExpanded ? RAIL_EXPANDED_WIDTH : RAIL_COLLAPSED_WIDTH
+  const wideEnoughForSplit = useIsWideEnough(MIN_PANE_WIDTH * 2 + SPLIT_GAP + railWidth)
 
   if (zen) return null
 
-  const activeId = runtime?.activeId ?? null
   const activeWorkspace = activeId ? getWorkspace(activeId) : null
-  const activeState = activeId && runtime ? (runtime.states[activeId] ?? null) : null
-  const activeHost = activeState ? hostFromUrl(displayUrl(activeState.url)) : ''
-  const secondaryWorkspace = runtime?.secondaryId ? getWorkspace(runtime.secondaryId) : null
-  const railWidth = railExpanded ? 220 : 56
+  const activeHost = activeUrl ? hostFromUrl(displayUrl(activeUrl)) : ''
+  const secondaryWorkspace = secondaryId ? getWorkspace(secondaryId) : null
   const splitEligible =
-    activeId !== null &&
-    activeId !== 'browser' &&
-    activeId !== 'cloud' &&
-    width >= MIN_PANE_WIDTH * 2 + SPLIT_GAP + railWidth
-  const splitActive = runtime?.split === true
+    activeId !== null && activeId !== 'browser' && activeId !== 'cloud' && wideEnoughForSplit
   // Pulse Browser already has its own back/forward controls in its 72px chrome;
   // Cloud Sync and Home have no web history. Every other workspace gets them here.
   const showHistory = activeId !== null && activeId !== 'browser' && activeId !== 'cloud'
-  const canGoBack = activeState?.canGoBack === true
-  const canGoForward = activeState?.canGoForward === true
 
   const historyAction = (direction: 'back' | 'forward'): void => {
     if (!activeId) return
@@ -243,33 +275,21 @@ export function TitleBar() {
 
       {/* Right: status + tools + window controls */}
       <div className="titlebar-no-drag flex h-full items-center">
-        <span
-          className="mr-1 hidden items-center gap-2 rounded-lg px-2 py-1 md:inline-flex"
-          title={`App memory: ${formatBytes(runtime?.appMemoryBytes ?? 0)} of 2 GB budget`}
-        >
-          <span className="font-mono text-2xs text-muted">
-            {formatBytes(runtime?.appMemoryBytes ?? 0)}
-          </span>
-          <Meter
-            value={(runtime?.appMemoryBytes ?? 0) / MEMORY_BUDGET_BYTES}
-            className="w-10"
-            label="App memory against 2 GB budget"
-          />
-        </span>
+        <TitleBarMemory />
 
-        <IconButton
-          label={splitTitle}
-          active={splitActive}
-          disabled={!splitEligible && !splitActive}
-          onClick={() => setSplitMenuOpen(!splitMenuOpen)}
-        >
-          <Columns2 size={15} aria-hidden />
-        </IconButton>
-        <IconButton
-          label={zen ? 'Exit zen mode' : 'Enter zen mode (Ctrl+\\)'}
-          onClick={toggleZen}
-        >
-          {zen ? <Minimize2 size={15} aria-hidden /> : <Maximize2 size={15} aria-hidden />}
+        <div className="relative">
+          <IconButton
+            label={splitTitle}
+            active={splitActive || splitMenuOpen}
+            disabled={!splitEligible && !splitActive}
+            onClick={() => setSplitMenuOpen(!splitMenuOpen)}
+          >
+            <Columns2 size={15} aria-hidden />
+          </IconButton>
+          {splitMenuOpen ? <SplitMenu /> : null}
+        </div>
+        <IconButton label="Enter zen mode (Ctrl+\)" onClick={toggleZen}>
+          <Maximize2 size={15} aria-hidden />
         </IconButton>
         <button
           type="button"
@@ -283,7 +303,7 @@ export function TitleBar() {
         </button>
         <IconButton label="Phone Companion (Ctrl+Shift+P)" onClick={togglePhone} className="relative">
           <MonitorSmartphone size={15} aria-hidden />
-          {bridge?.running ? (
+          {bridgeRunning ? (
             <span aria-hidden className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-online" />
           ) : null}
         </IconButton>
@@ -321,8 +341,6 @@ export function TitleBar() {
           <X size={15} aria-hidden />
         </button>
       </div>
-
-      {splitMenuOpen ? <SplitMenu anchorRight={190} /> : null}
     </header>
   )
-}
+})

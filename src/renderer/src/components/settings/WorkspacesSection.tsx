@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
+import { useShallow } from 'zustand/react/shallow'
 import { RotateCcw } from 'lucide-react'
 import { WORKSPACES, type WorkspaceDefinition } from '@shared/workspaces'
 import { normalizeHttpUrl } from '@shared/validation'
 import { errorMessage, invoke } from '../../lib/api'
 import { zoomPercent } from '../../lib/format'
-import { useShell, workspaceState } from '../../store/shell'
+import { useShell } from '../../store/shell'
 import { WorkspaceGlyph } from '../BrandIcons'
 import { Badge } from '../ui/Badge'
 import { Button } from '../ui/Button'
@@ -13,17 +14,18 @@ import { Kbd } from '../ui/Kbd'
 import { Toggle } from '../ui/Toggle'
 import { SectionHint, SectionTitle } from './SettingRow'
 
-function WorkspaceRow({ workspace }: { workspace: WorkspaceDefinition }) {
-  const settings = useShell((state) => state.settings)
-  const runtime = useShell((state) => state.runtime)
+const WorkspaceRow = memo(function WorkspaceRow({ workspace }: { workspace: WorkspaceDefinition }) {
+  const { override, zoom, isolated } = useShell(
+    useShallow((state) => ({
+      override: state.settings.workspaceUrls[workspace.id] ?? '',
+      zoom: state.runtime?.states[workspace.id]?.zoom ?? state.settings.zoom[workspace.id] ?? 0,
+      isolated: state.settings.isolatedWorkspaces.includes(workspace.id)
+    }))
+  )
   const patchSettings = useShell((state) => state.patchSettings)
   const pushToast = useShell((state) => state.pushToast)
-  const override = settings.workspaceUrls[workspace.id] ?? ''
   const [draft, setDraft] = useState(override)
   const [error, setError] = useState<string | null>(null)
-  const state = workspaceState(runtime, workspace.id)
-  const zoom = state?.zoom ?? settings.zoom[workspace.id] ?? 0
-  const isolated = settings.isolatedWorkspaces.includes(workspace.id)
   const isCloud = workspace.id === 'cloud'
 
   useEffect(() => {
@@ -33,9 +35,10 @@ function WorkspaceRow({ workspace }: { workspace: WorkspaceDefinition }) {
 
   const commit = (): void => {
     const trimmed = draft.trim()
+    const currentUrls = useShell.getState().settings.workspaceUrls
     if (!trimmed) {
       if (override) {
-        const next = { ...settings.workspaceUrls }
+        const next = { ...currentUrls }
         delete next[workspace.id]
         patchSettings({ workspaceUrls: next })
       }
@@ -48,13 +51,14 @@ function WorkspaceRow({ workspace }: { workspace: WorkspaceDefinition }) {
       return
     }
     setError(null)
-    patchSettings({ workspaceUrls: { ...settings.workspaceUrls, [workspace.id]: result.value } })
+    patchSettings({ workspaceUrls: { ...currentUrls, [workspace.id]: result.value } })
   }
 
   const setIsolated = (checked: boolean): void => {
+    const current = useShell.getState().settings.isolatedWorkspaces
     const next = checked
-      ? [...settings.isolatedWorkspaces.filter((id) => id !== workspace.id), workspace.id]
-      : settings.isolatedWorkspaces.filter((id) => id !== workspace.id)
+      ? [...current.filter((id) => id !== workspace.id), workspace.id]
+      : current.filter((id) => id !== workspace.id)
     patchSettings({ isolatedWorkspaces: next })
   }
 
@@ -119,7 +123,7 @@ function WorkspaceRow({ workspace }: { workspace: WorkspaceDefinition }) {
               className="mb-0.5"
               disabled={!override}
               onClick={() => {
-                const next = { ...settings.workspaceUrls }
+                const next = { ...useShell.getState().settings.workspaceUrls }
                 delete next[workspace.id]
                 patchSettings({ workspaceUrls: next })
                 setDraft('')
@@ -130,14 +134,22 @@ function WorkspaceRow({ workspace }: { workspace: WorkspaceDefinition }) {
             </Button>
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <label className="flex items-center gap-2.5 text-xs text-muted">
+            <div className="flex items-center gap-2.5 text-xs text-muted">
               <Toggle
+                id={`ws-isolate-${workspace.id}`}
                 label={`Isolate session for ${workspace.name}`}
+                labelledBy={`ws-isolate-label-${workspace.id}`}
                 checked={isolated}
                 onChange={setIsolated}
               />
-              Isolate session
-            </label>
+              <label
+                id={`ws-isolate-label-${workspace.id}`}
+                htmlFor={`ws-isolate-${workspace.id}`}
+                className="cursor-pointer"
+              >
+                Isolate session
+              </label>
+            </div>
             <span className="inline-flex items-center gap-2 text-xs text-muted">
               Zoom
               <span className="font-mono text-fg">{zoomPercent(zoom)}</span>
@@ -156,7 +168,7 @@ function WorkspaceRow({ workspace }: { workspace: WorkspaceDefinition }) {
       )}
     </div>
   )
-}
+})
 
 export function WorkspacesSection() {
   return (
